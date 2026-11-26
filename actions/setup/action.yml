@@ -1,0 +1,92 @@
+name: EAS preview setup
+description: Install dependencies and EAS CLI for one Expo app, ready for an EAS build or update
+
+# Run after actions/checkout. On pull_request events it checks out the PR head
+# commit (not GitHub's merge commit), so `eas update --auto` uses the real
+# commit message and the fingerprint matches the branch.
+
+inputs:
+  working-directory:
+    description: App directory (where app.config and eas.json live)
+    required: true
+  eas-environment:
+    description: EAS environment the api-base-url is written to
+    default: development
+  api-base-url:
+    description: >-
+      Written to the EAS environment as EXPO_PUBLIC_API_BASE_URL (builds read
+      it server-side). Empty writes nothing. Update jobs leave it empty and
+      apply their URL locally instead (see platform-update).
+    default: ''
+  install-command:
+    description: Dependency install command, run from the repository root (e.g. add --filter, or `&& bun run codegen`)
+    default: bun install --frozen-lockfile
+  eas-cli-version:
+    description: EAS CLI version; the actions parse its --json output
+    default: 21.8.0
+  bun-version:
+    description: Bun version to set up when bun is not on PATH yet
+    default: 1.4.5
+  expo-token:
+    description: Expo access token
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Check out PR head commit so --auto uses the real message
+      if: ${{ github.event_name == 'pull_request' }}
+      shell: bash
+      env:
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: |
+        set -euo pipefail
+        git fetch --no-tags --depth=1 origin "$HEAD_SHA"
+        git checkout -f "$HEAD_SHA"
+        git log -1 --oneline
+
+    - name: Check for bun
+      id: bun
+      shell: bash
+      run: |
+        if command -v bun > /dev/null; then echo "found=true" >> "$GITHUB_OUTPUT"; fi
+
+    - if: ${{ steps.bun.outputs.found != 'true' }}
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: ${{ inputs.bun-version }}
+
+    - name: Install dependencies
+      shell: bash
+      env:
+        INSTALL_COMMAND: ${{ inputs.install-command }}
+        BUN_CONFIG_HTTP_IDLE_TIMEOUT: "60"
+      run: |
+        set -euo pipefail
+        source "$GITHUB_ACTION_PATH/../../scripts/ci-report.sh"
+        echo "Running: $INSTALL_COMMAND"
+        # bun install can hang silently on degraded registry connections; kill
+        # a stuck attempt and retry once.
+        if ! timeout 600 bash -c "$INSTALL_COMMAND"; then
+          echo "::warning title=install::The install command failed or timed out; retrying once"
+          if ! timeout 900 bash -c "$INSTALL_COMMAND"; then
+            report_failure install "The install command failed twice (output above)"
+            exit 1
+          fi
+        fi
+
+    - name: Set up EAS
+      uses: expo/expo-github-action@c7b66a9c327a43a8fa7c0158e7f30d6040d2481e # 8.2.1
+      with:
+        eas-version: ${{ inputs.eas-cli-version }}
+        packager: bun
+        token: ${{ inputs.expo-token }}
+
+    - name: Write the API base URL to the EAS environment
+      if: ${{ inputs.api-base-url != '' }}
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        EAS_ENVIRONMENT: ${{ inputs.eas-environment }}
+        API_BASE_URL: ${{ inputs.api-base-url }}
+      run: eas env:create --force --environment="$EAS_ENVIRONMENT" --name=EXPO_PUBLIC_API_BASE_URL --value="$API_BASE_URL" --visibility=plaintext

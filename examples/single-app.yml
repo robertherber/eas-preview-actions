@@ -1,0 +1,40 @@
+# Copy to .github/workflows/eas-preview.yml in a repository with one Expo app.
+name: EAS preview
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+# A new push to a PR supersedes the previous run. Other runs get a unique group,
+# so main keeps the reusable workflow's per-job queues.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  eas:
+    # Fork PRs get no secrets (and cannot comment), so they are skipped.
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
+      deployments: write
+    uses: robertherber/eas-preview-actions/.github/workflows/eas-dev-client.yml@v1
+    with:
+      working-directory: .
+      app-key: app
+      app-name: My app
+      expo-account: my-account
+      eas-project-slug: my-app
+      eas-project-id: <your-project-id>
+      is-pr: ${{ github.event_name == 'pull_request' }}
+      # PRs publish to their own branch; main to main.
+      branch: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || github.ref_name }}
+      # Deployments for builds on main (optional).
+      ios-environment: Dev client iOS
+      android-environment: Dev client Android
+    secrets:
+      EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}

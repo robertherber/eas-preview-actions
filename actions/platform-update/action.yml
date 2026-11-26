@@ -1,0 +1,219 @@
+name: EAS platform update
+description: Bundle and publish an EAS update for one platform with a fixed environment, and optionally upload its sourcemaps to Sentry
+
+# Expects the setup action to have run (with api-base-url empty). One platform
+# per job, so iOS and Android bundle in parallel and neither waits for builds.
+#
+# Why this does not just run `eas update --environment <env>`: that loads the
+# project's shared EAS environment over the local env at bundle time, and other
+# runs (other PRs, main) may keep rewriting values such as
+# EXPO_PUBLIC_API_BASE_URL there, so the iOS and Android updates of one PR
+# could each bundle a different value. Instead the shared environment is read
+# once, the job's own values are applied last (scripts/eas-effective-env.ts),
+# the bundle is exported exactly as eas-cli does, and
+# `eas update --skip-bundler` publishes that output.
+
+inputs:
+  platform:
+    description: ios or android
+    required: true
+  branch:
+    description: EAS Update branch to publish to
+    required: true
+  eas-environment:
+    description: EAS environment for variable resolution
+    default: development
+  working-directory:
+    description: App directory
+    required: true
+  api-base-url:
+    description: EXPO_PUBLIC_API_BASE_URL for this update, over the EAS environment's; empty keeps the environment's
+    default: ''
+  env-overrides:
+    description: >-
+      Extra variables for this update, one NAME=value per line (dotenv style),
+      applied last over the EAS environment and api-base-url. Empty values are
+      ignored. They are set for the export and for `eas update` (app config).
+    default: ''
+  metro-cache-key-files:
+    description: >-
+      Extra files (globs relative to the repository root, one per line) whose
+      changes must invalidate the Metro cache, e.g. a Babel plugin's config.
+      The app's eas.json and .env* files are always included.
+    default: .env*
+  sentry-org:
+    description: Sentry organization; the sourcemap upload is skipped when this or sentry-project is empty
+    default: ''
+  sentry-project:
+    description: Sentry project
+    default: ''
+  sentry-auth-token:
+    description: Sentry auth token
+    default: ''
+
+outputs:
+  update-group:
+    description: Update group id
+    value: ${{ steps.update.outputs.group }}
+  runtime-version:
+    description: Runtime version (fingerprint) of the update
+    value: ${{ steps.update.outputs.runtime-version }}
+  update-output:
+    description: Raw JSON output from eas update
+    value: ${{ steps.update.outputs.update-output }}
+  api-base-url:
+    description: The EXPO_PUBLIC_API_BASE_URL the bundle was built with
+    value: ${{ steps.environment.outputs.api-base-url }}
+  sourcemaps-uploaded:
+    description: Whether the Sentry sourcemap upload succeeded (empty if it did not run)
+    value: ${{ steps.sourcemaps.outputs.uploaded }}
+
+runs:
+  using: composite
+  steps:
+    # One read of the shared EAS environment for this job. The dumps go through
+    # files, not stdout, so eas-cli's own output cannot mix into them.
+    - name: Resolve the update's environment
+      id: environment
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        scripts="$GITHUB_ACTION_PATH/../../scripts"
+        source "$scripts/ci-report.sh"
+        env -0 > "$RUNNER_TEMP/local-env.dump"
+        export EAS_ENV_DUMP="$RUNNER_TEMP/eas-env.dump"
+        # The inner shell expands EAS_ENV_DUMP, inside env:exec.
+        # shellcheck disable=SC2016
+        run_captured environment "$RUNNER_TEMP/eas-env-exec.out" \
+          eas env:exec --non-interactive "$EAS_ENVIRONMENT" 'env -0 > "$EAS_ENV_DUMP"'
+        cat "$RUNNER_TEMP/eas-env-exec.out"
+        if [[ ! -s "$EAS_ENV_DUMP" ]]; then
+          report_failure environment "eas env:exec ran but wrote no $EAS_ENVIRONMENT environment"
+          exit 1
+        fi
+        if ! bun "$scripts/eas-effective-env.ts" resolve \
+          "$RUNNER_TEMP/local-env.dump" "$EAS_ENV_DUMP" "$RUNNER_TEMP/eas-effective-env.json" "$RUNNER_TEMP/eas-job-overrides.json"; then
+          report_failure environment "Could not resolve the update environment (see the error above)"
+          exit 1
+        fi
+        rm -f "$RUNNER_TEMP/local-env.dump" "$EAS_ENV_DUMP"
+        echo "metro-cache-path=$(node -p "require('path').join(require('os').tmpdir(), 'metro-cache')")" >> "$GITHUB_OUTPUT"
+      env:
+        EAS_ENVIRONMENT: ${{ inputs.eas-environment }}
+        EAS_API_BASE_URL: ${{ inputs.api-base-url }}
+        EAS_ENV_OVERRIDES: ${{ inputs.env-overrides }}
+
+    # Metro's transform cache only tracks each file's own contents, the Babel
+    # and Metro config, and dependency versions. Everything else that changes
+    # the output is in the key prefix: the inlined EXPO_PUBLIC_* values
+    # actually used for this bundle (after the job's overrides), eas.json, the
+    # .env files and the caller's extra key files. The lockfiles come after the
+    # prefix: Metro tracks dependency versions itself, so a cache from before a
+    # lockfile change is still safe to restore. The commit SHA makes each run
+    # save its own, newer cache. eas-cli's own export passes --clear, so it
+    # never uses a cache.
+    - name: Cache Metro
+      uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+      with:
+        path: ${{ steps.environment.outputs.metro-cache-path }}
+        key: metro-cache-${{ runner.os }}-${{ inputs.platform }}-${{ inputs.eas-environment }}-${{ inputs.working-directory }}-${{ steps.environment.outputs.metro-env-hash }}-${{ hashFiles(format('{0}/eas.json', inputs.working-directory), format('{0}/.env*', inputs.working-directory), inputs.metro-cache-key-files || format('{0}/eas.json', inputs.working-directory)) }}-${{ hashFiles('bun.lock', 'bun.lockb', 'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml') }}-${{ github.sha }}
+        restore-keys: |
+          metro-cache-${{ runner.os }}-${{ inputs.platform }}-${{ inputs.eas-environment }}-${{ inputs.working-directory }}-${{ steps.environment.outputs.metro-env-hash }}-${{ hashFiles(format('{0}/eas.json', inputs.working-directory), format('{0}/.env*', inputs.working-directory), inputs.metro-cache-key-files || format('{0}/eas.json', inputs.working-directory)) }}-${{ hashFiles('bun.lock', 'bun.lockb', 'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml') }}-
+          metro-cache-${{ runner.os }}-${{ inputs.platform }}-${{ inputs.eas-environment }}-${{ inputs.working-directory }}-${{ steps.environment.outputs.metro-env-hash }}-${{ hashFiles(format('{0}/eas.json', inputs.working-directory), format('{0}/.env*', inputs.working-directory), inputs.metro-cache-key-files || format('{0}/eas.json', inputs.working-directory)) }}-
+
+    # The same export eas-cli runs for `eas update` on SDK 50+
+    # (src/project/publish.ts buildBundlesAsync): --output-dir, --dump-sourcemap,
+    # --dump-assetmap and --platform. It also passes --clear whenever
+    # --environment is set; that is left out so the Metro cache above is used.
+    - name: Export ${{ inputs.platform }} bundle
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        scripts="$GITHUB_ACTION_PATH/../../scripts"
+        source "$scripts/ci-report.sh"
+        export_log="$RUNNER_TEMP/expo-export-$PLATFORM.log"
+        # tee keeps the full output in the log; PIPESTATUS keeps the export's exit status.
+        set +e
+        bun "$scripts/eas-effective-env.ts" exec "$RUNNER_TEMP/eas-effective-env.json" -- \
+          bunx expo export --output-dir dist --dump-sourcemap --dump-assetmap --platform "$PLATFORM" 2>&1 | tee "$export_log"
+        export_status="${PIPESTATUS[0]}"
+        set -e
+        if ((export_status != 0)); then
+          # Inline annotations on the failing file and line, where Metro/Babel name one.
+          bun "$scripts/metro-error-annotations.ts" \
+            "$export_log" "$GITHUB_WORKSPACE" "$WORKING_DIRECTORY" "$RUNNER_TEMP/metro-cause" || true
+          cause="$(cat "$RUNNER_TEMP/metro-cause" 2>/dev/null || failure_cause "$export_log")"
+          report_failure bundle "$PLATFORM export failed: ${cause:-expo export exited with status $export_status}"
+          exit "$export_status"
+        fi
+      env:
+        PLATFORM: ${{ inputs.platform }}
+        WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        NODE_OPTIONS: --max-old-space-size=8192
+
+    - name: Publish ${{ inputs.platform }} update
+      id: update
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        scripts="$GITHUB_ACTION_PATH/../../scripts"
+        source "$scripts/ci-report.sh"
+        # --skip-bundler publishes dist as exported above. --environment no
+        # longer feeds the bundle (buildBundlesAsync is skipped); eas-cli still
+        # uses it for the runtime version (fingerprint) and records it on the
+        # update. The job's overrides are set too, since the app config the
+        # update records is evaluated here.
+        run_captured publish "$RUNNER_TEMP/eas-update.json" \
+          bun "$scripts/eas-effective-env.ts" exec "$RUNNER_TEMP/eas-job-overrides.json" -- \
+          eas update --skip-bundler --input-dir dist --auto --branch "$BRANCH" --platform "$PLATFORM" --non-interactive --json --environment "$EAS_ENVIRONMENT"
+        update_output="$(cat "$RUNNER_TEMP/eas-update.json")"
+        echo "::group::Raw update output"
+        echo "$update_output"
+        echo "::endgroup::"
+        group="$(printf '%s' "$update_output" | jq -r --arg platform "$PLATFORM" 'map(select(.platform == $platform)) | first | .group // empty')"
+        runtime_version="$(printf '%s' "$update_output" | jq -r --arg platform "$PLATFORM" 'map(select(.platform == $platform)) | first | .runtimeVersion // empty')"
+        if [[ -z "$group" ]]; then
+          report_failure publish "eas update returned no $PLATFORM update group"
+          exit 1
+        fi
+        echo "Published $PLATFORM update group $group with EXPO_PUBLIC_API_BASE_URL ${API_BASE_URL_USED:-(unset)}"
+        delimiter="EOF_$(openssl rand -hex 8)"
+        {
+          echo "group=$group"
+          echo "runtime-version=$runtime_version"
+          echo "update-output<<$delimiter"
+          echo "$update_output"
+          echo "$delimiter"
+        } >> "$GITHUB_OUTPUT"
+      env:
+        BRANCH: ${{ inputs.branch }}
+        PLATFORM: ${{ inputs.platform }}
+        EAS_ENVIRONMENT: ${{ inputs.eas-environment }}
+        API_BASE_URL_USED: ${{ steps.environment.outputs.api-base-url }}
+        NODE_OPTIONS: --max-old-space-size=8192
+
+    # Sourcemaps of exactly the published bundle, from the export above.
+    # A failed upload only warns: the update is already published and usable.
+    - name: Upload ${{ inputs.platform }} sourcemaps
+      id: sourcemaps
+      if: ${{ inputs.sentry-org != '' && inputs.sentry-project != '' }}
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        if bunx sentry-expo-upload-sourcemaps dist; then
+          echo "uploaded=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning title=sourcemap upload::Sentry sourcemap upload for the $PLATFORM update failed (output above); the update itself was published. Errors from this update will not be symbolicated in Sentry."
+          printf '### ⚠️ sourcemap upload failed\n\nThe %s update was published, but its sourcemaps did not reach Sentry; see the step log.\n' "$PLATFORM" >> "$GITHUB_STEP_SUMMARY"
+          echo "uploaded=false" >> "$GITHUB_OUTPUT"
+        fi
+      env:
+        SENTRY_URL: https://sentry.io
+        SENTRY_AUTH_TOKEN: ${{ inputs.sentry-auth-token }}
+        SENTRY_ORG: ${{ inputs.sentry-org }}
+        SENTRY_PROJECT: ${{ inputs.sentry-project }}
+        PLATFORM: ${{ inputs.platform }}

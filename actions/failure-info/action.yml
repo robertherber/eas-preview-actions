@@ -1,0 +1,31 @@
+name: EAS preview failure info
+description: For a failed job's notifications, the stage and cause the other actions recorded, and a link to the job's log
+
+# Reads the last "stage<TAB>cause" line the setup, fingerprint-build,
+# platform-update and wait-for-build actions recorded (scripts/ci-report.sh).
+# The job link needs actions: read; without it the run is linked instead.
+
+inputs:
+  github-token:
+    description: Token used to look up this job's log URL
+    default: ${{ github.token }}
+
+outputs:
+  stage:
+    description: The failed stage (job when none was recorded)
+    value: ${{ steps.info.outputs.stage }}
+  cause:
+    description: One-line cause
+    value: ${{ steps.info.outputs.cause }}
+  job-url:
+    description: This job's log, or the run
+    value: ${{ steps.info.outputs.job-url }}
+
+runs:
+  using: composite
+  steps:
+    - id: info
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/../../scripts/failure-info.sh"'
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}

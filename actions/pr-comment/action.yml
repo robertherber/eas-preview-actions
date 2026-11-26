@@ -1,0 +1,186 @@
+name: EAS preview PR comment
+description: Ensure the single preview PR comment exists, write one entry to it, or read an entry's status
+
+# One comment per PR holds every preview entry (app x kind x platform). Each
+# job writes only its own entry; the comment keeps everyone else's.
+#
+# Modes:
+#   ensure  create the comment if missing (a placeholder naming the sha) and
+#           merge duplicates. Run it once per workflow before the jobs that
+#           write; concurrent ensures from several workflows converge on the
+#           oldest comment.
+#   write   (default) write this job's entry. Interim states can pass
+#           verify: false; the job's final write should verify.
+#   status  set the status output to the entry's current status ('' if none).
+#
+# Any entry field left empty here falls back to the matching EAS_COMMENT_*
+# variable in the job's env (e.g. EAS_COMMENT_APP for app-key), so a job can
+# set the shared fields once. Outside a PR, or when the token cannot comment
+# (fork PRs), it does nothing; errors only warn.
+
+inputs:
+  mode:
+    description: ensure, write or status
+    default: write
+  github-token:
+    description: Token that can write PR comments (pull-requests write)
+    default: ${{ github.token }}
+  pr-number:
+    description: Pull request number; empty skips
+    default: ${{ github.event.pull_request.number }}
+  marker:
+    description: Hidden marker that identifies the comment (empty means <!-- eas-preview -->); use another one for a separate comment
+    default: ''
+  app-order:
+    description: Comma-separated app keys to list first, in this order; others follow in order of first appearance
+    default: ''
+  app-key:
+    description: Unique key of the app (or web preview) in the comment
+    default: ''
+  app-name:
+    description: Section title (defaults to the app key)
+    default: ''
+  app-icon-url:
+    description: Icon shown next to the section title
+    default: ''
+  kind:
+    description: update, build or web
+    default: ''
+  platform:
+    description: ios, android, ios-simulator or web
+    default: ''
+  status:
+    description: >-
+      publishing, checking, building, deploying, ready, failed, cancelled,
+      removed, or a job status (success, failure, cancelled)
+    default: ''
+  sha:
+    description: Commit the entry is for
+    default: ${{ github.event.pull_request.head.sha || github.sha }}
+  verify:
+    description: false writes once without the verify loop (interim states)
+    default: ''
+  failure-file:
+    description: File whose last "stage<TAB>cause" line describes a failure; defaults to $RUNNER_TEMP/eas-failure, where the other actions record failures
+    default: ''
+  url:
+    description: Web previews - this deploy's URL (empty when it failed)
+    default: ''
+  summary:
+    description: Web previews - short text for the row's last column
+    default: ''
+  details:
+    description: Web previews - markdown shown collapsed below the web table
+    default: ''
+  details-file:
+    description: Web previews - file holding the details markdown
+    default: ''
+  details-title:
+    description: Title of the collapsed details block
+    default: ''
+  eas-project-id:
+    description: EAS project ID, for update links and QR codes
+    default: ''
+  eas-project-slug:
+    description: Expo project slug, for build links and the QR code's app scheme
+    default: ''
+  expo-account:
+    description: Expo account (owner), for build links
+    default: ''
+  branch:
+    description: EAS Update branch
+    default: ''
+  update-group:
+    description: Published update group ID
+    default: ''
+  runtime-version:
+    description: Runtime version (fingerprint) of the update or build
+    default: ''
+  sourcemaps-uploaded:
+    description: false when the update's sourcemap upload failed
+    default: ''
+  build-id:
+    description: EAS build ID
+    default: ''
+  build-url:
+    description: Link to the build
+    default: ''
+  build-status:
+    description: EAS build status
+    default: ''
+  build-created-at:
+    description: When the build started
+    default: ''
+  build-completed-at:
+    description: When the build finished
+    default: ''
+  build-is-new:
+    description: true when this run started the build
+    default: ''
+  build-was-pending:
+    description: true when the build had not finished when this run found or started it
+    default: ''
+  bun-version:
+    description: Bun version to set up when bun is not on PATH yet
+    default: 1.4.5
+
+outputs:
+  status:
+    description: The entry's current status (mode status)
+    value: ${{ steps.comment.outputs.status }}
+  result:
+    description: What happened (skipped, no-permission, error, ensured, status, confirmed, superseded, unconfirmed, absent, written)
+    value: ${{ steps.comment.outputs.result }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check for bun
+      id: bun
+      shell: bash
+      run: |
+        if command -v bun > /dev/null; then echo "found=true" >> "$GITHUB_OUTPUT"; fi
+
+    - if: ${{ steps.bun.outputs.found != 'true' }}
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: ${{ inputs.bun-version }}
+
+    - name: Update the preview comment
+      id: comment
+      shell: bash
+      run: bun "$GITHUB_ACTION_PATH/../../scripts/eas-pr-comment.ts"
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        PR_NUMBER: ${{ inputs.pr-number }}
+        EAS_COMMENT_IN_MODE: ${{ inputs.mode }}
+        EAS_COMMENT_IN_MARKER: ${{ inputs.marker }}
+        EAS_COMMENT_IN_APP_ORDER: ${{ inputs.app-order }}
+        EAS_COMMENT_IN_APP: ${{ inputs.app-key }}
+        EAS_COMMENT_IN_APP_NAME: ${{ inputs.app-name }}
+        EAS_COMMENT_IN_APP_ICON_URL: ${{ inputs.app-icon-url }}
+        EAS_COMMENT_IN_KIND: ${{ inputs.kind }}
+        EAS_COMMENT_IN_PLATFORM: ${{ inputs.platform }}
+        EAS_COMMENT_IN_STATUS: ${{ inputs.status }}
+        EAS_COMMENT_IN_SHA: ${{ inputs.sha }}
+        EAS_COMMENT_IN_VERIFY: ${{ inputs.verify }}
+        EAS_COMMENT_IN_FAILURE_FILE: ${{ inputs.failure-file }}
+        EAS_COMMENT_IN_URL: ${{ inputs.url }}
+        EAS_COMMENT_IN_SUMMARY: ${{ inputs.summary }}
+        EAS_COMMENT_IN_DETAILS: ${{ inputs.details }}
+        EAS_COMMENT_IN_DETAILS_FILE: ${{ inputs.details-file }}
+        EAS_COMMENT_IN_DETAILS_TITLE: ${{ inputs.details-title }}
+        EAS_COMMENT_IN_PROJECT_ID: ${{ inputs.eas-project-id }}
+        EAS_COMMENT_IN_APP_SLUG: ${{ inputs.eas-project-slug }}
+        EAS_COMMENT_IN_EXPO_ACCOUNT: ${{ inputs.expo-account }}
+        EAS_COMMENT_IN_BRANCH: ${{ inputs.branch }}
+        EAS_COMMENT_IN_UPDATE_GROUP: ${{ inputs.update-group }}
+        EAS_COMMENT_IN_RUNTIME_VERSION: ${{ inputs.runtime-version }}
+        EAS_COMMENT_IN_SOURCEMAPS_UPLOADED: ${{ inputs.sourcemaps-uploaded }}
+        EAS_COMMENT_IN_BUILD_ID: ${{ inputs.build-id }}
+        EAS_COMMENT_IN_BUILD_URL: ${{ inputs.build-url }}
+        EAS_COMMENT_IN_BUILD_STATUS: ${{ inputs.build-status }}
+        EAS_COMMENT_IN_BUILD_CREATED_AT: ${{ inputs.build-created-at }}
+        EAS_COMMENT_IN_BUILD_COMPLETED_AT: ${{ inputs.build-completed-at }}
+        EAS_COMMENT_IN_BUILD_IS_NEW: ${{ inputs.build-is-new }}
+        EAS_COMMENT_IN_BUILD_WAS_PENDING: ${{ inputs.build-was-pending }}

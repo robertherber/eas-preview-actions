@@ -1,0 +1,91 @@
+name: EAS preview web entry
+description: Report a web preview (any web or Storybook deploy you run yourself) in the shared preview PR comment
+
+# Writes one row of the comment's web table. Run the pr-comment action with
+# mode: ensure earlier in the workflow (e.g. in a job the deploy job needs),
+# so one comment is created up front. A failed deploy keeps showing the last
+# successful URL; status: removed marks the preview gone (e.g. on PR close)
+# without creating a comment.
+
+inputs:
+  app-key:
+    description: Unique key of this preview in the comment (e.g. web, docs)
+    required: true
+  app-name:
+    description: Row title (defaults to the key)
+    default: ''
+  app-icon-url:
+    description: Icon shown next to the row title
+    default: ''
+  status:
+    description: >-
+      deploying, ready, failed, cancelled, removed, or a job status (success,
+      failure, cancelled), e.g. job.status in an always() step
+    required: true
+  url:
+    description: This deploy's URL (empty when it failed)
+    default: ''
+  summary:
+    description: Short text for the row's last column (markdown)
+    default: ''
+  details:
+    description: Markdown shown collapsed below the web table
+    default: ''
+  details-title:
+    description: Title of the collapsed details block (default "<app-name> - details")
+    default: ''
+  sha:
+    description: Commit the preview was built from
+    default: ${{ github.event.pull_request.head.sha || github.sha }}
+  marker:
+    description: Comment marker (empty means <!-- eas-preview -->); must match the one the other preview jobs use
+    default: ''
+  github-token:
+    description: Token that can write PR comments (pull-requests write)
+    default: ${{ github.token }}
+  pr-number:
+    description: Pull request number; empty skips
+    default: ${{ github.event.pull_request.number }}
+  bun-version:
+    description: Bun version to set up when bun is not on PATH yet
+    default: 1.4.5
+
+outputs:
+  result:
+    description: What happened (see the pr-comment action)
+    value: ${{ steps.comment.outputs.result }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check for bun
+      id: bun
+      shell: bash
+      run: |
+        if command -v bun > /dev/null; then echo "found=true" >> "$GITHUB_OUTPUT"; fi
+
+    - if: ${{ steps.bun.outputs.found != 'true' }}
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: ${{ inputs.bun-version }}
+
+    - name: Update the preview comment
+      id: comment
+      shell: bash
+      run: bun "$GITHUB_ACTION_PATH/../../scripts/eas-pr-comment.ts"
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        PR_NUMBER: ${{ inputs.pr-number }}
+        EAS_COMMENT_IN_MODE: write
+        EAS_COMMENT_IN_KIND: web
+        EAS_COMMENT_IN_PLATFORM: web
+        EAS_COMMENT_IN_MARKER: ${{ inputs.marker }}
+        EAS_COMMENT_IN_APP: ${{ inputs.app-key }}
+        EAS_COMMENT_IN_APP_NAME: ${{ inputs.app-name }}
+        EAS_COMMENT_IN_APP_ICON_URL: ${{ inputs.app-icon-url }}
+        EAS_COMMENT_IN_STATUS: ${{ inputs.status }}
+        EAS_COMMENT_IN_URL: ${{ inputs.url }}
+        EAS_COMMENT_IN_SUMMARY: ${{ inputs.summary }}
+        EAS_COMMENT_IN_DETAILS: ${{ inputs.details }}
+        EAS_COMMENT_IN_DETAILS_TITLE: ${{ inputs.details-title }}
+        EAS_COMMENT_IN_SHA: ${{ inputs.sha }}

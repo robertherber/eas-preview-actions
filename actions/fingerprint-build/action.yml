@@ -1,0 +1,79 @@
+name: EAS fingerprint build
+description: Start an EAS build for one platform unless a usable build for the current fingerprint exists
+
+# Expects the setup action to have run. Does not wait for the build: report the
+# found or started build first (e.g. in the PR comment), then use the
+# wait-for-build action when is-pending is true.
+
+inputs:
+  platform:
+    description: ios or android
+    required: true
+  profile:
+    description: eas.json build profile
+    required: true
+  eas-environment:
+    description: EAS environment the fingerprint is computed in
+    default: development
+  working-directory:
+    description: App directory
+    required: true
+  expo-account:
+    description: Expo account (owner) of the project, for the build link
+    required: true
+  eas-project-slug:
+    description: Expo project slug, for the build link
+    required: true
+  force-build:
+    description: Build even if a build for the fingerprint exists
+    default: "false"
+  is-pull-request:
+    description: On PRs, builds that expire within a day are not reused
+    default: "false"
+  autosubmit:
+    description: Submit a new build to the stores
+    default: "false"
+
+outputs:
+  build-id:
+    description: ID of the reused or newly started build
+    value: ${{ steps.build.outputs.build-id }}
+  build-url:
+    description: expo.dev link to the build
+    value: ${{ steps.build.outputs.build-url }}
+  build-status:
+    description: EAS status of the build when it was found or started
+    value: ${{ steps.build.outputs.build-status }}
+  did-start-new-build:
+    description: Whether a new build was started
+    value: ${{ steps.build.outputs.did-start-new-build }}
+  is-pending:
+    description: Whether the build (new, or reused but unfinished) still has to finish
+    value: ${{ steps.build.outputs.is-pending }}
+  build-created-at:
+    description: When the build was created (started)
+    value: ${{ steps.build.outputs.build-created-at }}
+  build-completed-at:
+    description: When the build finished; empty while it is still pending
+    value: ${{ steps.build.outputs.build-completed-at }}
+  fingerprint:
+    description: The platform's fingerprint (runtime version)
+    value: ${{ steps.build.outputs.fingerprint }}
+
+runs:
+  using: composite
+  steps:
+    - name: Find or start ${{ inputs.platform }} build
+      id: build
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: '"$GITHUB_ACTION_PATH/fingerprint-build.sh"'
+      env:
+        PLATFORM: ${{ inputs.platform }}
+        PROFILE: ${{ inputs.profile }}
+        EAS_ENVIRONMENT: ${{ inputs.eas-environment }}
+        EXPO_ACCOUNT: ${{ inputs.expo-account }}
+        EXPO_PROJECT_SLUG: ${{ inputs.eas-project-slug }}
+        FORCE_BUILD: ${{ inputs.force-build }}
+        IS_PULL_REQUEST: ${{ inputs.is-pull-request }}
+        AUTO_SUBMIT: ${{ inputs.autosubmit }}

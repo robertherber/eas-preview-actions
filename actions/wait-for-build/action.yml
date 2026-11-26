@@ -1,0 +1,63 @@
+name: Wait for EAS build
+description: Wait for one EAS build to finish; on failure report its status, error and link
+
+# Expects the EAS CLI to be set up and logged in (the setup action).
+
+inputs:
+  build-id:
+    description: EAS build ID
+    required: true
+  build-url:
+    description: Link to the build, used in the failure report
+    default: ''
+  platform-label:
+    description: Name of the build in logs and failure reports (e.g. iOS)
+    default: EAS
+  working-directory:
+    description: App directory
+    default: .
+  timeout-seconds:
+    description: Give up after this long
+    default: "3600"
+  poll-interval-seconds:
+    description: Seconds between status lookups
+    default: "30"
+
+outputs:
+  build-completed-at:
+    description: When the build finished (empty if it did not)
+    value: ${{ steps.build-time.outputs.build-completed-at }}
+
+runs:
+  using: composite
+  steps:
+    - name: Wait for ${{ inputs.platform-label }} build
+      id: wait
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: '"$GITHUB_ACTION_PATH/wait-for-builds.sh"'
+      env:
+        BUILD_ID: ${{ inputs.build-id }}
+        PLATFORM_LABEL: ${{ inputs.platform-label }}
+        EAS_BUILD_TIMEOUT_SECONDS: ${{ inputs.timeout-seconds }}
+        EAS_BUILD_POLL_INTERVAL_SECONDS: ${{ inputs.poll-interval-seconds }}
+
+    - name: Report build failure
+      if: ${{ failure() && steps.wait.outcome == 'failure' }}
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: '"$GITHUB_ACTION_PATH/report-build-failure.sh"'
+      env:
+        BUILD_ID: ${{ inputs.build-id }}
+        BUILD_URL: ${{ inputs.build-url || format('build {0}', inputs.build-id) }}
+        PLATFORM_LABEL: ${{ inputs.platform-label }}
+
+    # Only for display (e.g. the PR comment's "built at"); never fails the job.
+    - name: Read build completion time
+      id: build-time
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        "$GITHUB_ACTION_PATH/build-time.sh" || echo "::warning::Could not read the build's completion time"
+      env:
+        BUILD_ID: ${{ inputs.build-id }}

@@ -1,0 +1,793 @@
+name: EAS dev client
+
+# Publishes one Expo app's EAS updates and builds its dev clients, every
+# platform in its own job and all in parallel: updates never wait for native
+# builds, and each build only runs when EAS has no usable build for the
+# platform's fingerprint. Call it once per app, for PRs and for the default
+# branch.
+#
+# There is no simulator update job: the fingerprint is per platform, not per
+# build profile, so the iOS update on the same branch serves the simulator build.
+#
+# Permissions come from the calling job (none are set here): PR callers grant
+# pull-requests: write (the PR comment) and actions: read (job log links);
+# callers that create deployments grant deployments: write.
+#
+# No top-level concurrency: github.workflow is the caller's name here, so a
+# group would collide with the caller's own.
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: App directory (where app.config and eas.json live), relative to the repository root
+        type: string
+        required: true
+      app-name:
+        description: Display name in the PR comment and notifications
+        type: string
+        required: true
+      app-key:
+        description: Unique id of this app in the PR comment (e.g. mobile)
+        type: string
+        required: true
+      app-icon-url:
+        description: Icon shown next to the app's PR comment heading
+        type: string
+        default: ''
+      eas-project-id:
+        description: EAS project ID (extra.eas.projectId), for update links and QR codes
+        type: string
+        required: true
+      eas-project-slug:
+        description: Expo project slug (app config slug), for links and the QR code
+        type: string
+        required: true
+      expo-account:
+        description: Expo account that owns the project, for build links
+        type: string
+        required: true
+      eas-environment:
+        description: EAS environment for variables, fingerprints and updates
+        type: string
+        default: development
+      device-profile:
+        description: eas.json build profile of the device dev client
+        type: string
+        default: development
+      simulator-profile:
+        description: eas.json build profile of the iOS simulator dev client; empty disables it
+        type: string
+        default: development-simulator
+      branch:
+        description: EAS Update branch (e.g. pr-123 for PRs)
+        type: string
+        required: true
+      is-pr:
+        description: PR run; enables the PR comment and skips builds that expire within a day
+        type: boolean
+        default: false
+      ios:
+        description: Publish the iOS update and build the iOS dev client
+        type: boolean
+        default: true
+      android:
+        description: Publish the Android update and build the Android dev client
+        type: boolean
+        default: true
+      ios-simulator:
+        description: Build the iOS simulator dev client (also publishes the iOS update)
+        type: boolean
+        default: true
+      publish-updates:
+        description: Publish the updates (off for native-only runs)
+        type: boolean
+        default: true
+      force-build:
+        description: Build even when a build for the fingerprint exists
+        type: boolean
+        default: false
+      api-base-url:
+        description: >-
+          EXPO_PUBLIC_API_BASE_URL for this run: applied to the updates, and
+          written to the EAS environment before builds. Empty keeps the
+          environment's.
+        type: string
+        default: ''
+      env-overrides:
+        description: >-
+          Extra variables for the updates, one NAME=value per line, applied
+          last (e.g. EXPO_PUBLIC_* values for this PR)
+        type: string
+        default: ''
+      metro-cache-key-files:
+        description: Extra files (globs, one per line) whose changes invalidate the Metro cache
+        type: string
+        default: .env*
+      runs-on:
+        description: Runner label for every job
+        type: string
+        default: ubuntu-latest
+      install-command:
+        description: Dependency install command, run from the repository root
+        type: string
+        default: bun install --frozen-lockfile
+      eas-cli-version:
+        description: EAS CLI version
+        type: string
+        default: 21.8.0
+      bun-version:
+        description: Bun version (when bun is not already on the runner)
+        type: string
+        default: 1.4.5
+      ios-environment:
+        description: GitHub environment each finished non-PR iOS build is deployed to; empty for none
+        type: string
+        default: ''
+      android-environment:
+        description: GitHub environment each finished non-PR Android build is deployed to; empty for none
+        type: string
+        default: ''
+      ios-simulator-environment:
+        description: GitHub environment each finished non-PR iOS simulator build is deployed to; empty for none
+        type: string
+        default: ''
+      sentry-org:
+        description: Sentry organization for the updates' sourcemaps; empty skips the upload
+        type: string
+        default: ''
+      sentry-project:
+        description: Sentry project for the updates' sourcemaps; empty skips the upload
+        type: string
+        default: ''
+      comment-marker:
+        description: Hidden marker of the PR comment; every workflow writing the same comment must use the same one
+        type: string
+        default: <!-- eas-preview -->
+      app-order:
+        description: Comma-separated app keys to list first in the PR comment
+        type: string
+        default: ''
+    secrets:
+      EXPO_TOKEN:
+        required: true
+      SENTRY_AUTH_TOKEN:
+        required: false
+      DISCORD_WEBHOOK:
+        required: false
+    outputs:
+      result:
+        description: >-
+          success or failure of the update and build jobs only, for merge
+          gates: prepare-comment only touches the PR comment and must not
+          decide it.
+        value: ${{ jobs.result.outputs.result }}
+
+jobs:
+  # Creates the PR comment before the other jobs start, so one push normally
+  # creates one comment (and one notification). Several workflows (other apps,
+  # web previews) may each run this at once; instead of serializing them, each
+  # ensure keeps the oldest comment and deletes the others it raced into
+  # creating, so no job waits for another workflow's runner.
+  #
+  # No permissions block: it inherits pull-requests: write from the PR caller.
+  prepare-comment:
+    name: Prepare PR comment
+    if: ${{ inputs.is-pr }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 10
+    steps:
+      - name: Find or create the preview comment
+        uses: robertherber/eas-preview-actions/actions/pr-comment@v1
+        continue-on-error: true
+        with:
+          mode: ensure
+          marker: ${{ inputs.comment-marker }}
+          app-order: ${{ inputs.app-order }}
+          bun-version: ${{ inputs.bun-version }}
+
+  update-ios:
+    name: Update (iOS)
+    needs: prepare-comment
+    # !cancelled(): prepare-comment is skipped outside PRs and may fail; neither may block this.
+    if: ${{ !cancelled() && inputs.publish-updates && (inputs.ios || (inputs.ios-simulator && inputs.simulator-profile != '')) }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 45
+    # Per app and job. Non-PR runs queue behind the previous push instead of
+    # cancelling it, so an older update or deployment never lands after a
+    # newer one. PR runs are unique; the caller cancels superseded PR runs.
+    concurrency:
+      group: ${{ github.workflow }}-${{ inputs.app-key }}-${{ inputs.is-pr && github.run_id || github.ref }}-update-ios
+      cancel-in-progress: false
+    env:
+      HAS_DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK != '' }}
+      # Shared fields of this job's PR comment entry (see actions/pr-comment).
+      EAS_COMMENT_MARKER: ${{ inputs.comment-marker }}
+      EAS_COMMENT_APP_ORDER: ${{ inputs.app-order }}
+      EAS_COMMENT_APP: ${{ inputs.app-key }}
+      EAS_COMMENT_APP_NAME: ${{ inputs.app-name }}
+      EAS_COMMENT_APP_ICON_URL: ${{ inputs.app-icon-url }}
+      EAS_COMMENT_APP_SLUG: ${{ inputs.eas-project-slug }}
+      EAS_COMMENT_PROJECT_ID: ${{ inputs.eas-project-id }}
+      EAS_COMMENT_EXPO_ACCOUNT: ${{ inputs.expo-account }}
+      EAS_COMMENT_BRANCH: ${{ inputs.branch }}
+      EAS_COMMENT_KIND: update
+      EAS_COMMENT_PLATFORM: ios
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: PR comment - publishing
+        if: ${{ inputs.is-pr }}
+        uses: robertherber/eas-preview-actions/actions/pr-comment@v1
+        continue-on-error: true
+        with:
+          status: publishing
+          verify: "false"
+          bun-version: ${{ inputs.bun-version }}
+      - uses: robertherber/eas-preview-actions/actions/setup@v1
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          eas-environment: ${{ inputs.eas-environment }}
+          api-base-url: ''  # the update applies its URL locally; see platform-update
+          install-command: ${{ inputs.install-command }}
+          eas-cli-version: ${{ inputs.eas-cli-version }}
+          bun-version: ${{ inputs.bun-version }}
+          expo-token: ${{ secrets.EXPO_TOKEN }}
+      - uses: robertherber/eas-preview-actions/actions/platform-update@v1
+        id: update
+        with:
+          platform: ios
+          branch: ${{ inputs.branch }}
+          eas-environment: ${{ inputs.eas-environment }}
+          working-directory: ${{ inputs.working-directory }}
+          api-base-url: ${{ inputs.api-base-url }}
+          env-overrides: ${{ inputs.env-overrides }}
+          metro-cache-key-files: ${{ inputs.metro-cache-key-files }}
+          sentry-org: ${{ inputs.sentry-org }}
+          sentry-project: ${{ inputs.sentry-project }}
+          sentry-auth-token: ${{ secrets.SENTRY_AUTH_TOKEN }}
+      - name: PR comment - result
+        if: ${{ always() && inputs.is-pr }}
+        uses: robertherber/eas-preview-actions/actions/pr-comment@v1
+        continue-on-error: true
+        with:
+          status: ${{ job.status }}
+          failure-file: ${{ runner.temp }}/eas-failure
+          update-group: ${{ steps.update.outputs.update-group }}
+          runtime-version: ${{ steps.update.outputs.runtime-version }}
+          sourcemaps-uploaded: ${{ steps.update.outputs.sourcemaps-uploaded }}
+      # PR runs post only failures to Discord, with the cause and links; the
+      # PR comment carries everything else.
+      - name: Failure details
+        id: failure-info
+        if: ${{ failure() && inputs.is-pr && env.HAS_DISCORD_WEBHOOK == 'true' }}
+        uses: robertherber/eas-preview-actions/actions/failure-info@v1
+        continue-on-error: true
+      - name: Discord - failure
+        uses: sarisia/actions-status-discord@eb045afee445dc055c18d3d90bd0f244fd062708 # v1.16.0
+        if: ${{ failure() && env.HAS_DISCORD_WEBHOOK == 'true' }}
+        with:
+          webhook: ${{ secrets.DISCORD_WEBHOOK }}
+          title: "[${{ inputs.eas-environment }}] ${{ inputs.app-name }} iOS update failed (${{ inputs.branch }})"
+          status: Failure
+          description: |
+            ${{ inputs.is-pr && format('**{0} · iOS update**: {1} failed: {2}', inputs.app-name, steps.failure-info.outputs.stage, steps.failure-info.outputs.cause) || '' }}
+            ${{ inputs.is-pr && format('[Job log]({0}) · [PR #{1}]({2})', steps.failure-info.outputs.job-url, github.event.pull_request.number, github.event.pull_request.html_url) || '' }}
+      - name: Discord - update published
+        uses: sarisia/actions-status-discord@eb045afee445dc055c18d3d90bd0f244fd062708 # v1.16.0
+        if: ${{ success() && !inputs.is-pr && env.HAS_DISCORD_WEBHOOK == 'true' }}
+        with:
+          webhook: ${{ secrets.DISCORD_WEBHOOK }}
+          title: "[${{ inputs.eas-environment }}] ${{ inputs.app-name }} iOS update published (${{ inputs.branch }})"
+          nodetail: true
+          color: 0x0099FF
+          description: ${{ format('[View update](https://expo.dev/accounts/{0}/projects/{1}/updates/{2})', inputs.expo-account, inputs.eas-project-slug, steps.update.outputs.update-group) }}
+
+  update-android:
+    name: Update (Android)
+    needs: prepare-comment
+    # !cancelled(): prepare-comment is skipped outside PRs and may fail; neither may block this.
+    if: ${{ !cancelled() && inputs.publish-updates && inputs.android }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 45
+    # Per app and job. Non-PR runs queue behind the previous push instead of
+    # cancelling it, so an older update or deployment never lands after a
+    # newer one. PR runs are unique; the caller cancels superseded PR runs.
+    concurrency:
+      group: ${{ github.workflow }}-${{ inputs.app-key }}-${{ inputs.is-pr && github.run_id || github.ref }}-update-android
+      cancel-in-progress: false
+    env:
+      HAS_DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK != '' }}
+      # Shared fields of this job's PR comment entry (see actions/pr-comment).
+      EAS_COMMENT_MARKER: ${{ inputs.comment-marker }}
+      EAS_COMMENT_APP_ORDER: ${{ inputs.app-order }}
+      EAS_COMMENT_APP: ${{ inputs.app-key }}
+      EAS_COMMENT_APP_NAME: ${{ inputs.app-name }}
+      EAS_COMMENT_APP_ICON_URL: ${{ inputs.app-icon-url }}
+      EAS_COMMENT_APP_SLUG: ${{ inputs.eas-project-slug }}
+      EAS_COMMENT_PROJECT_ID: ${{ inputs.eas-project-id }}
+      EAS_COMMENT_EXPO_ACCOUNT: ${{ inputs.expo-account }}
+      EAS_COMMENT_BRANCH: ${{ inputs.branch }}
+      EAS_COMMENT_KIND: update
+      EAS_COMMENT_PLATFORM: android
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: PR comment - publishing
+        if: ${{ inputs.is-pr }}
+        uses: robertherber/eas-preview-actions/actions/pr-comment@v1
+        continue-on-error: true
+        with:
+          status: publishing
+          verify: "false"
+          bun-version: ${{ inputs.bun-version }}
+      - uses: robertherber/eas-preview-actions/actions/setup@v1
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          eas-environment: ${{ inputs.eas-environment }}
+          api-base-url: ''  # the update applies its URL locally; see platform-update
+          install-command: ${{ inputs.install-command }}
+          eas-cli-version: ${{ inputs.eas-cli-version }}
+          bun-version: ${{ inputs.bun-version }}
+          expo-token: ${{ secrets.EXPO_TOKEN }}
+      - uses: robertherber/eas-preview-actions/actions/platform-update@v1
+        id: update
+        with:
+          platform: android
+          branch: ${{ inputs.branch }}
+          eas-environment: ${{ inputs.eas-environment }}
+          working-directory: ${{ inputs.working-directory }}
+          api-base-url: ${{ inputs.api-base-url }}
+          env-overrides: ${{ inputs.env-overrides }}
+          metro-cache-key-files: ${{ inputs.metro-cache-key-files }}
+          sentry-org: ${{ inputs.sentry-org }}
+          sentry-project: ${{ inputs.sentry-project }}
+          sentry-auth-token: ${{ secrets.SENTRY_AUTH_TOKEN }}
+      - name: PR comment - result
+        if: ${{ always() && inputs.is-pr }}
+        uses: robertherber/eas-preview-actions/actions/pr-comment@v1
+        continue-on-error: true
+        with:
+          status: ${{ job.status }}
+          failure-file: ${{ runner.temp }}/eas-failure
+          update-group: ${{ steps.update.outputs.update-group }}
+          runtime-version: ${{ steps.update.outputs.runtime-version }}
+          sourcemaps-uploaded: ${{ steps.update.outputs.sourcemaps-uploaded }}
+      # PR runs post only failures to Discord, with the cause and links; the
+      # PR comment carries everything else.
+      - name: Failure details
+        id: failure-info
+        if: ${{ failure() && inputs.is-pr && env.HAS_DISCORD_WEBHOOK == 'true' }}
+        uses: robertherber/eas-preview-actions/actions/failure-info@v1
+        continue-on-error: true
+      - name: Discord - failure
+        uses: sarisia/actions-status-discord@eb045afee445dc055c18d3d90bd0f244fd062708 # v1.16.0
+        if: ${{ failure() && env.HAS_DISCORD_WEBHOOK == 'true' }}
+        with:
+          webhook: ${{ secrets.DISCORD_WEBHOOK }}
+          title: "[${{ inputs.eas-environment }}] ${{ inputs.app-name }} Android update failed (${{ inputs.branch }})"
+          status: Failure
+          description: |
+            ${{ inputs.is-pr && format('**{0} · Android update**: {1} failed: {2}', inputs.app-name, steps.failure-info.outputs.stage, steps.failure-info.outputs.cause) || '' }}
+            ${{ inputs.is-pr && format('[Job log]({0}) · [PR #{1}]({2})', steps.failure-info.outputs.job-url, github.event.pull_request.number, github.event.pull_request.html_url) || '' }}
+      - name: Discord - update published
+        uses: sarisia/actions-status-discord@eb045afee445dc055c18d3d90bd0f244fd062708 # v1.16.0
+        if: ${{ success() && !inputs.is-pr && env.HAS_DISCORD_WEBHOOK == 'true' }}
+        with:
+          webhook: ${{ secrets.DISCORD_WEBHOOK }}
+          title: "[${{ inputs.eas-environment }}] ${{ inputs.app-name }} Android update published (${{ inputs.branch }})"
+          nodetail: true
+          color: 0x0099FF
+          description: ${{ format('[View update](https://expo.dev/accounts/{0}/projects/{1}/updates/{2})', inputs.expo-account, inputs.eas-project-slug, steps.update.outputs.update-group) }}
+
+  build-ios:
+    name: Dev client build (iOS)
+    needs: prepare-comment
+    if: ${{ !cancelled() && inputs.ios }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 90
+    # Per app and job. Non-PR runs queue behind the previous push instead of
+    # cancelling it, so an older update or deployment never lands after a
+    # newer one. PR runs are unique; the caller cancels superseded PR runs.
+    concurrency:
+      group: ${{ github.workflow }}-${{ inputs.app-key }}-${{ inputs.is-pr && github.run_id || github.ref }}-build-ios
+      cancel-in-progress: false
+    # The deployment is created by this job, inside the per-platform queue
+    # above, so deployments land in build order and a slower run can never
+    # roll the environment back. An empty name (PRs, or no environment input)
+    # means no deployment. A failed build shows as a failed deployment.
+    environment:
+      name: ${{ !inputs.is-pr && inputs.ios-environment || '' }}
+      url: ${{ steps.build.outputs.build-url }}
+    env:
+      HAS_DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK != '' }}
+      # Shared fields of this job's PR comment entry (see actions/pr-comment).
+      EAS_COMMENT_MARKER: ${{ inputs.comment-marker }}
+      EAS_COMMENT_APP_ORDER: ${{ inputs.app-order }}
+      EAS_COMMENT_APP: ${{ inputs.app-key }}
+      EAS_COMMENT_APP_NAME: ${{ inputs.app-name }}
+      EAS_COMMENT_APP_ICON_URL: ${{ inputs.app-icon-url }}
+      EAS_COMMENT_APP_SLUG: ${{ inputs.eas-project-slug }}
+      EAS_COMMENT_PROJECT_ID: ${{ inputs.eas-project-id }}
+      EAS_COMMENT_EXPO_ACCOUNT: ${{ inputs.expo-account }}
+      EAS_COMMENT_BRANCH: ${{ inputs.branch }}
+      EAS_COMMENT_KIND: build
+      EAS_COMMENT_PLATFORM: ios
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: PR comment - checking fingerprint
+        if: ${{ inputs.is-pr }}
+        uses: robertherber/eas-preview-actions/actions/pr-comment@v1
+        continue-on-error: true
+        with:
+          status: checking
+          verify: "false"
+          bun-version: ${{ inputs.bun-version }}
+      - uses: robertherber/eas-preview-actions/actions/setup@v1
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          eas-environment: ${{ inputs.eas-environment }}
+          api-base-url: ${{ inputs.api-base-url }}
+          install-command: ${{ inputs.install-command }}
+          eas-cli-version: ${{ inputs.eas-cli-version }}
+          bun-version: ${{ inputs.bun-version }}
+          expo-token: ${{ secrets.EXPO_TOKEN }}
+      - uses: robertherber/eas-preview-actions/actions/fingerprint-build@v1
+        id: build
+        with:
+          platform: ios
+          profile: ${{ inputs.device-profile }}
+          eas-environment: ${{ inputs.eas-environment }}
+          working-directory: ${{ inputs.working-directory }}
+          expo-account: ${{ inputs.expo-account }}
+          eas-project-slug: ${{ inputs.eas-project-slug }}
+          force-build: ${{ inputs.force-build }}
+          is-pull-request: ${{ inputs.is-pr }}
+      - name: PR comment - build found or started
+        if: ${{ inputs.is-pr }}
+        uses: robertherber/eas-preview-actions/actions/pr-comment@v1
+        continue-on-error: true
+        with:
+          status: ${{ steps.build.outputs.is-pending == 'true' && 'building' || 'ready' }}
+          verify: "false"
+          build-id: ${{ steps.build.outputs.build-id }}
+          build-url: ${{ steps.build.outputs.build-url }}
+          build-status: ${{ steps.build.outputs.build-status }}
+          runtime-version: ${{ steps.build.outputs.fingerprint }}
+          build-created-at: ${{ steps.build.outputs.build-created-at }}
+          build-completed-at: ${{ steps.build.outputs.build-completed-at }}
+          build-is-new: ${{ steps.build.outputs.did-start-new-build }}
+          build-was-pending: ${{ steps.build.outputs.is-pending }}
+      # Also waits for a reused build that has not finished yet (e.g. started
+      # by an earlier push), so the comment ends on ready or failed.
+      - name: Wait for build
+        id: wait
+        if: ${{ steps.build.outputs.is-pending == 'true' }}
+        uses: robertherber/eas-preview-actions/actions/wait-for-build@v1
+        with:
+          build-id: ${{ steps.build.outputs.build-id }}
+          build-url: ${{ steps.build.outputs.build-url }}
+          platform-label: iOS
+          working-directory: ${{ inputs.working-directory }}
+      - name: PR comment - result
+        if: ${{ always() && inputs.is-pr }}
+        uses: robertherber/eas-preview-actions/actions/pr-comment@v1
+        continue-on-error: true
+        with:
+          status: ${{ job.status }}
+          failure-file: ${{ runner.temp }}/eas-failure
+          build-id: ${{ steps.build.outputs.build-id }}
+          build-url: ${{ steps.build.outputs.build-url }}
+          build-status: ${{ steps.build.outputs.is-pending == 'true' && job.status == 'success' && 'FINISHED' || steps.build.outputs.build-status }}
+          runtime-version: ${{ steps.build.outputs.fingerprint }}
+          build-created-at: ${{ steps.build.outputs.build-created-at }}
+          build-completed-at: ${{ steps.wait.outputs.build-completed-at || steps.build.outputs.build-completed-at }}
+          build-is-new: ${{ steps.build.outputs.did-start-new-build }}
+          build-was-pending: ${{ steps.build.outputs.is-pending }}
+      # PR runs post only failures to Discord, with the cause and links; the
+      # PR comment carries everything else.
+      - name: Failure details
+        id: failure-info
+        if: ${{ failure() && inputs.is-pr && env.HAS_DISCORD_WEBHOOK == 'true' }}
+        uses: robertherber/eas-preview-actions/actions/failure-info@v1
+        continue-on-error: true
+      - name: Discord - failure
+        uses: sarisia/actions-status-discord@eb045afee445dc055c18d3d90bd0f244fd062708 # v1.16.0
+        if: ${{ failure() && env.HAS_DISCORD_WEBHOOK == 'true' }}
+        with:
+          webhook: ${{ secrets.DISCORD_WEBHOOK }}
+          title: "[${{ inputs.device-profile }}] ${{ inputs.app-name }} iOS dev client build failed (${{ inputs.branch }})"
+          status: Failure
+          description: |
+            ${{ inputs.is-pr && format('**{0} · iOS dev client**: {1} failed: {2}', inputs.app-name, steps.failure-info.outputs.stage, steps.failure-info.outputs.cause) || '' }}
+            ${{ inputs.is-pr && format('[Job log]({0}) · [PR #{1}]({2})', steps.failure-info.outputs.job-url, github.event.pull_request.number, github.event.pull_request.html_url) || '' }}
+      - name: Discord - new build completed
+        uses: sarisia/actions-status-discord@eb045afee445dc055c18d3d90bd0f244fd062708 # v1.16.0
+        if: ${{ success() && !inputs.is-pr && env.HAS_DISCORD_WEBHOOK == 'true' && steps.build.outputs.did-start-new-build == 'true' }}
+        with:
+          webhook: ${{ secrets.DISCORD_WEBHOOK }}
+          title: "[${{ inputs.device-profile }}] ${{ inputs.app-name }} new iOS dev client completed (${{ inputs.branch }})"
+          nodetail: true
+          color: 0x00FF00
+          description: ${{ format('[iOS build]({0})', steps.build.outputs.build-url) }}
+
+  build-android:
+    name: Dev client build (Android)
+    needs: prepare-comment
+    if: ${{ !cancelled() && inputs.android }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 90
+    # Per app and job. Non-PR runs queue behind the previous push instead of
+    # cancelling it, so an older update or deployment never lands after a
+    # newer one. PR runs are unique; the caller cancels superseded PR runs.
+    concurrency:
+      group: ${{ github.workflow }}-${{ inputs.app-key }}-${{ inputs.is-pr && github.run_id || github.ref }}-build-android
+      cancel-in-progress: false
+    # The deployment is created by this job, inside the per-platform queue
+    # above, so deployments land in build order and a slower run can never
+    # roll the environment back. An empty name (PRs, or no environment input)
+    # means no deployment. A failed build shows as a failed deployment.
+    environment:
+      name: ${{ !inputs.is-pr && inputs.android-environment || '' }}
+      url: ${{ steps.build.outputs.build-url }}
+    env:
+      HAS_DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK != '' }}
+      # Shared fields of this job's PR comment entry (see actions/pr-comment).
+      EAS_COMMENT_MARKER: ${{ inputs.comment-marker }}
+      EAS_COMMENT_APP_ORDER: ${{ inputs.app-order }}
+      EAS_COMMENT_APP: ${{ inputs.app-key }}
+      EAS_COMMENT_APP_NAME: ${{ inputs.app-name }}
+      EAS_COMMENT_APP_ICON_URL: ${{ inputs.app-icon-url }}
+      EAS_COMMENT_APP_SLUG: ${{ inputs.eas-project-slug }}
+      EAS_COMMENT_PROJECT_ID: ${{ inputs.eas-project-id }}
+      EAS_COMMENT_EXPO_ACCOUNT: ${{ inputs.expo-account }}
+      EAS_COMMENT_BRANCH: ${{ inputs.branch }}
+      EAS_COMMENT_KIND: build
+      EAS_COMMENT_PLATFORM: android
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: PR comment - checking fingerprint
+        if: ${{ inputs.is-pr }}
+        uses: robertherber/eas-preview-actions/actions/pr-comment@v1
+        continue-on-error: true
+        with:
+          status: checking
+          verify: "false"
+          bun-version: ${{ inputs.bun-version }}
+      - uses: robertherber/eas-preview-actions/actions/setup@v1
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          eas-environment: ${{ inputs.eas-environment }}
+          api-base-url: ${{ inputs.api-base-url }}
+          install-command: ${{ inputs.install-command }}
+          eas-cli-version: ${{ inputs.eas-cli-version }}
+          bun-version: ${{ inputs.bun-version }}
+          expo-token: ${{ secrets.EXPO_TOKEN }}
+      - uses: robertherber/eas-preview-actions/actions/fingerprint-build@v1
+        id: build
+        with:
+          platform: android
+          profile: ${{ inputs.device-profile }}
+          eas-environment: ${{ inputs.eas-environment }}
+          working-directory: ${{ inputs.working-directory }}
+          expo-account: ${{ inputs.expo-account }}
+          eas-project-slug: ${{ inputs.eas-project-slug }}
+          force-build: ${{ inputs.force-build }}
+          is-pull-request: ${{ inputs.is-pr }}
+      - name: PR comment - build found or started
+        if: ${{ inputs.is-pr }}
+        uses: robertherber/eas-preview-actions/actions/pr-comment@v1
+        continue-on-error: true
+        with:
+          status: ${{ steps.build.outputs.is-pending == 'true' && 'building' || 'ready' }}
+          verify: "false"
+          build-id: ${{ steps.build.outputs.build-id }}
+          build-url: ${{ steps.build.outputs.build-url }}
+          build-status: ${{ steps.build.outputs.build-status }}
+          runtime-version: ${{ steps.build.outputs.fingerprint }}
+          build-created-at: ${{ steps.build.outputs.build-created-at }}
+          build-completed-at: ${{ steps.build.outputs.build-completed-at }}
+          build-is-new: ${{ steps.build.outputs.did-start-new-build }}
+          build-was-pending: ${{ steps.build.outputs.is-pending }}
+      # Also waits for a reused build that has not finished yet (e.g. started
+      # by an earlier push), so the comment ends on ready or failed.
+      - name: Wait for build
+        id: wait
+        if: ${{ steps.build.outputs.is-pending == 'true' }}
+        uses: robertherber/eas-preview-actions/actions/wait-for-build@v1
+        with:
+          build-id: ${{ steps.build.outputs.build-id }}
+          build-url: ${{ steps.build.outputs.build-url }}
+          platform-label: Android
+          working-directory: ${{ inputs.working-directory }}
+      - name: PR comment - result
+        if: ${{ always() && inputs.is-pr }}
+        uses: robertherber/eas-preview-actions/actions/pr-comment@v1
+        continue-on-error: true
+        with:
+          status: ${{ job.status }}
+          failure-file: ${{ runner.temp }}/eas-failure
+          build-id: ${{ steps.build.outputs.build-id }}
+          build-url: ${{ steps.build.outputs.build-url }}
+          build-status: ${{ steps.build.outputs.is-pending == 'true' && job.status == 'success' && 'FINISHED' || steps.build.outputs.build-status }}
+          runtime-version: ${{ steps.build.outputs.fingerprint }}
+          build-created-at: ${{ steps.build.outputs.build-created-at }}
+          build-completed-at: ${{ steps.wait.outputs.build-completed-at || steps.build.outputs.build-completed-at }}
+          build-is-new: ${{ steps.build.outputs.did-start-new-build }}
+          build-was-pending: ${{ steps.build.outputs.is-pending }}
+      # PR runs post only failures to Discord, with the cause and links; the
+      # PR comment carries everything else.
+      - name: Failure details
+        id: failure-info
+        if: ${{ failure() && inputs.is-pr && env.HAS_DISCORD_WEBHOOK == 'true' }}
+        uses: robertherber/eas-preview-actions/actions/failure-info@v1
+        continue-on-error: true
+      - name: Discord - failure
+        uses: sarisia/actions-status-discord@eb045afee445dc055c18d3d90bd0f244fd062708 # v1.16.0
+        if: ${{ failure() && env.HAS_DISCORD_WEBHOOK == 'true' }}
+        with:
+          webhook: ${{ secrets.DISCORD_WEBHOOK }}
+          title: "[${{ inputs.device-profile }}] ${{ inputs.app-name }} Android dev client build failed (${{ inputs.branch }})"
+          status: Failure
+          description: |
+            ${{ inputs.is-pr && format('**{0} · Android dev client**: {1} failed: {2}', inputs.app-name, steps.failure-info.outputs.stage, steps.failure-info.outputs.cause) || '' }}
+            ${{ inputs.is-pr && format('[Job log]({0}) · [PR #{1}]({2})', steps.failure-info.outputs.job-url, github.event.pull_request.number, github.event.pull_request.html_url) || '' }}
+      - name: Discord - new build completed
+        uses: sarisia/actions-status-discord@eb045afee445dc055c18d3d90bd0f244fd062708 # v1.16.0
+        if: ${{ success() && !inputs.is-pr && env.HAS_DISCORD_WEBHOOK == 'true' && steps.build.outputs.did-start-new-build == 'true' }}
+        with:
+          webhook: ${{ secrets.DISCORD_WEBHOOK }}
+          title: "[${{ inputs.device-profile }}] ${{ inputs.app-name }} new Android dev client completed (${{ inputs.branch }})"
+          nodetail: true
+          color: 0x00FF00
+          description: ${{ format('[Android build]({0})', steps.build.outputs.build-url) }}
+
+  build-ios-simulator:
+    name: Dev client build (iOS simulator)
+    needs: prepare-comment
+    if: ${{ !cancelled() && (inputs.ios-simulator && inputs.simulator-profile != '') }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 90
+    # Per app and job. Non-PR runs queue behind the previous push instead of
+    # cancelling it, so an older update or deployment never lands after a
+    # newer one. PR runs are unique; the caller cancels superseded PR runs.
+    concurrency:
+      group: ${{ github.workflow }}-${{ inputs.app-key }}-${{ inputs.is-pr && github.run_id || github.ref }}-build-ios-simulator
+      cancel-in-progress: false
+    # The deployment is created by this job, inside the per-platform queue
+    # above, so deployments land in build order and a slower run can never
+    # roll the environment back. An empty name (PRs, or no environment input)
+    # means no deployment. A failed build shows as a failed deployment.
+    environment:
+      name: ${{ !inputs.is-pr && inputs.ios-simulator-environment || '' }}
+      url: ${{ steps.build.outputs.build-url }}
+    env:
+      HAS_DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK != '' }}
+      # Shared fields of this job's PR comment entry (see actions/pr-comment).
+      EAS_COMMENT_MARKER: ${{ inputs.comment-marker }}
+      EAS_COMMENT_APP_ORDER: ${{ inputs.app-order }}
+      EAS_COMMENT_APP: ${{ inputs.app-key }}
+      EAS_COMMENT_APP_NAME: ${{ inputs.app-name }}
+      EAS_COMMENT_APP_ICON_URL: ${{ inputs.app-icon-url }}
+      EAS_COMMENT_APP_SLUG: ${{ inputs.eas-project-slug }}
+      EAS_COMMENT_PROJECT_ID: ${{ inputs.eas-project-id }}
+      EAS_COMMENT_EXPO_ACCOUNT: ${{ inputs.expo-account }}
+      EAS_COMMENT_BRANCH: ${{ inputs.branch }}
+      EAS_COMMENT_KIND: build
+      EAS_COMMENT_PLATFORM: ios-simulator
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: PR comment - checking fingerprint
+        if: ${{ inputs.is-pr }}
+        uses: robertherber/eas-preview-actions/actions/pr-comment@v1
+        continue-on-error: true
+        with:
+          status: checking
+          verify: "false"
+          bun-version: ${{ inputs.bun-version }}
+      - uses: robertherber/eas-preview-actions/actions/setup@v1
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          eas-environment: ${{ inputs.eas-environment }}
+          api-base-url: ${{ inputs.api-base-url }}
+          install-command: ${{ inputs.install-command }}
+          eas-cli-version: ${{ inputs.eas-cli-version }}
+          bun-version: ${{ inputs.bun-version }}
+          expo-token: ${{ secrets.EXPO_TOKEN }}
+      - uses: robertherber/eas-preview-actions/actions/fingerprint-build@v1
+        id: build
+        with:
+          platform: ios
+          profile: ${{ inputs.simulator-profile }}
+          eas-environment: ${{ inputs.eas-environment }}
+          working-directory: ${{ inputs.working-directory }}
+          expo-account: ${{ inputs.expo-account }}
+          eas-project-slug: ${{ inputs.eas-project-slug }}
+          force-build: ${{ inputs.force-build }}
+          is-pull-request: ${{ inputs.is-pr }}
+      - name: PR comment - build found or started
+        if: ${{ inputs.is-pr }}
+        uses: robertherber/eas-preview-actions/actions/pr-comment@v1
+        continue-on-error: true
+        with:
+          status: ${{ steps.build.outputs.is-pending == 'true' && 'building' || 'ready' }}
+          verify: "false"
+          build-id: ${{ steps.build.outputs.build-id }}
+          build-url: ${{ steps.build.outputs.build-url }}
+          build-status: ${{ steps.build.outputs.build-status }}
+          runtime-version: ${{ steps.build.outputs.fingerprint }}
+          build-created-at: ${{ steps.build.outputs.build-created-at }}
+          build-completed-at: ${{ steps.build.outputs.build-completed-at }}
+          build-is-new: ${{ steps.build.outputs.did-start-new-build }}
+          build-was-pending: ${{ steps.build.outputs.is-pending }}
+      # Also waits for a reused build that has not finished yet (e.g. started
+      # by an earlier push), so the comment ends on ready or failed.
+      - name: Wait for build
+        id: wait
+        if: ${{ steps.build.outputs.is-pending == 'true' }}
+        uses: robertherber/eas-preview-actions/actions/wait-for-build@v1
+        with:
+          build-id: ${{ steps.build.outputs.build-id }}
+          build-url: ${{ steps.build.outputs.build-url }}
+          platform-label: iOS simulator
+          working-directory: ${{ inputs.working-directory }}
+      - name: PR comment - result
+        if: ${{ always() && inputs.is-pr }}
+        uses: robertherber/eas-preview-actions/actions/pr-comment@v1
+        continue-on-error: true
+        with:
+          status: ${{ job.status }}
+          failure-file: ${{ runner.temp }}/eas-failure
+          build-id: ${{ steps.build.outputs.build-id }}
+          build-url: ${{ steps.build.outputs.build-url }}
+          build-status: ${{ steps.build.outputs.is-pending == 'true' && job.status == 'success' && 'FINISHED' || steps.build.outputs.build-status }}
+          runtime-version: ${{ steps.build.outputs.fingerprint }}
+          build-created-at: ${{ steps.build.outputs.build-created-at }}
+          build-completed-at: ${{ steps.wait.outputs.build-completed-at || steps.build.outputs.build-completed-at }}
+          build-is-new: ${{ steps.build.outputs.did-start-new-build }}
+          build-was-pending: ${{ steps.build.outputs.is-pending }}
+      # PR runs post only failures to Discord, with the cause and links; the
+      # PR comment carries everything else.
+      - name: Failure details
+        id: failure-info
+        if: ${{ failure() && inputs.is-pr && env.HAS_DISCORD_WEBHOOK == 'true' }}
+        uses: robertherber/eas-preview-actions/actions/failure-info@v1
+        continue-on-error: true
+      - name: Discord - failure
+        uses: sarisia/actions-status-discord@eb045afee445dc055c18d3d90bd0f244fd062708 # v1.16.0
+        if: ${{ failure() && env.HAS_DISCORD_WEBHOOK == 'true' }}
+        with:
+          webhook: ${{ secrets.DISCORD_WEBHOOK }}
+          title: "[${{ inputs.simulator-profile }}] ${{ inputs.app-name }} iOS simulator dev client build failed (${{ inputs.branch }})"
+          status: Failure
+          description: |
+            ${{ inputs.is-pr && format('**{0} · iOS simulator dev client**: {1} failed: {2}', inputs.app-name, steps.failure-info.outputs.stage, steps.failure-info.outputs.cause) || '' }}
+            ${{ inputs.is-pr && format('[Job log]({0}) · [PR #{1}]({2})', steps.failure-info.outputs.job-url, github.event.pull_request.number, github.event.pull_request.html_url) || '' }}
+      - name: Discord - new build completed
+        uses: sarisia/actions-status-discord@eb045afee445dc055c18d3d90bd0f244fd062708 # v1.16.0
+        if: ${{ success() && !inputs.is-pr && env.HAS_DISCORD_WEBHOOK == 'true' && steps.build.outputs.did-start-new-build == 'true' }}
+        with:
+          webhook: ${{ secrets.DISCORD_WEBHOOK }}
+          title: "[${{ inputs.simulator-profile }}] ${{ inputs.app-name }} new iOS simulator dev client completed (${{ inputs.branch }})"
+          nodetail: true
+          color: 0x00FF00
+          description: ${{ format('[iOS simulator build]({0})', steps.build.outputs.build-url) }}
+
+  # Judges the run by the update and build jobs alone (see the result output).
+  result:
+    name: Result
+    needs: [update-ios, update-android, build-ios, build-android, build-ios-simulator]
+    if: always()
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 5
+    outputs:
+      result: ${{ steps.result.outputs.result }}
+    steps:
+      - id: result
+        env:
+          ANY_FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: |
+          set -euo pipefail
+          if [[ "$ANY_FAILED" == "true" ]]; then
+            echo "result=failure" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=success" >> "$GITHUB_OUTPUT"
+          fi

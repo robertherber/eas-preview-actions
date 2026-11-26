@@ -1,0 +1,78 @@
+# Copy to .github/workflows/eas-preview.yml in a monorepo with two Expo apps.
+# Both apps' entries land in one PR comment.
+name: EAS preview
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  mobile:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
+    uses: robertherber/eas-preview-actions/.github/workflows/eas-dev-client.yml@v1
+    with:
+      working-directory: apps/mobile
+      app-key: mobile
+      app-name: Mobile app
+      app-order: mobile,admin
+      expo-account: my-account
+      eas-project-slug: my-app
+      eas-project-id: <your-project-id>
+      is-pr: ${{ github.event_name == 'pull_request' }}
+      branch: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || github.ref_name }}
+      # Install only this app's workspace.
+      install-command: bun install --frozen-lockfile --filter my-app
+      # Point PR previews at the PR's own backend.
+      api-base-url: ${{ github.event_name == 'pull_request' && format('https://pr-{0}.api.example.com', github.event.number) || '' }}
+      env-overrides: |
+        EXPO_PUBLIC_PREVIEW=true
+      sentry-org: my-org
+      sentry-project: my-app
+    secrets:
+      EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+      SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+      DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+
+  admin:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
+    uses: robertherber/eas-preview-actions/.github/workflows/eas-dev-client.yml@v1
+    with:
+      working-directory: apps/admin
+      app-key: admin
+      app-name: Admin app
+      app-order: mobile,admin
+      expo-account: my-account
+      eas-project-slug: my-admin-app
+      eas-project-id: <your-other-project-id>
+      is-pr: ${{ github.event_name == 'pull_request' }}
+      branch: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || github.ref_name }}
+      install-command: bun install --frozen-lockfile --filter my-admin-app
+      # No simulator build for this app.
+      simulator-profile: ''
+    secrets:
+      EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+
+  # Optional merge gate: the result output counts only the update and build
+  # jobs, never the PR comment.
+  previews-ok:
+    needs: [mobile, admin]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - if: ${{ (needs.mobile.result != 'skipped' && needs.mobile.outputs.result != 'success') || (needs.admin.result != 'skipped' && needs.admin.outputs.result != 'success') }}
+        run: exit 1
