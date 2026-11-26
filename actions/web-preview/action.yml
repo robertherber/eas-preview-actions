@@ -40,15 +40,15 @@ inputs:
   marker:
     description: Comment marker (empty means <!-- eas-preview -->); must match the one the other preview jobs use
     default: ''
-  github-token:
-    description: Token that can write PR comments (pull-requests write)
-    default: ${{ github.token }}
   pr-number:
     description: Pull request number; empty skips
     default: ${{ github.event.pull_request.number }}
   bun-version:
     description: Bun version to set up when bun is not on PATH yet
     default: 1.4.5
+  bun-version-file:
+    description: File with the Bun version (e.g. .bun-version or package.json); wins over bun-version when set
+    default: ''
 
 outputs:
   result:
@@ -67,14 +67,16 @@ runs:
     - if: ${{ steps.bun.outputs.found != 'true' }}
       uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       with:
-        bun-version: ${{ inputs.bun-version }}
+        bun-version: ${{ inputs.bun-version-file == '' && inputs.bun-version || '' }}
+        bun-version-file: ${{ inputs.bun-version-file }}
 
     - name: Update the preview comment
       id: comment
       shell: bash
       run: bun "$GITHUB_ACTION_PATH/../../scripts/eas-pr-comment.ts"
       env:
-        GITHUB_TOKEN: ${{ inputs.github-token }}
+        # Always the workflow token: only github-actions[bot] comments are treated as ours.
+        GITHUB_TOKEN: ${{ github.token }}
         PR_NUMBER: ${{ inputs.pr-number }}
         EAS_COMMENT_IN_MODE: write
         EAS_COMMENT_IN_KIND: web

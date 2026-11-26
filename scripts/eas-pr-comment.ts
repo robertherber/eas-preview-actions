@@ -38,6 +38,8 @@ const VERIFY_WAIT_JITTER_MILLISECONDS = 3_000
 export interface CommentSettings {
   marker: string
   appOrder: string[]
+  /** EAS project whose old continuous-deploy-fingerprint comments ours replaces (none deleted when unset). */
+  projectId?: string
 }
 
 export const DEFAULT_SETTINGS: CommentSettings = { appOrder: [], marker: DEFAULT_MARKER }
@@ -105,11 +107,11 @@ export interface PreviewEntry {
   /** Failed jobs: which stage failed and a one-line cause. */
   failureStage?: string
   failureCause?: string
-  /** Web previews: short text for the row's last column (API host, Storybook counts, removal note). */
+  /** Web previews: short text for the row's last column (e.g. the API host it talks to). */
   summary?: string
   /** Title of the collapsed block holding `details`. */
   detailsTitle?: string
-  /** Extra markdown shown with the entry (web preview API/landing, Storybook changed stories and coverage). */
+  /** Web previews: extra markdown shown collapsed below the web table. */
   details?: string
 }
 
@@ -558,7 +560,7 @@ function columnHeader(platform: 'ios' | 'android', fingerprint: string | undefin
   return fingerprint ? `${PLATFORM_LABELS[platform]} · \`${shortFingerprint(fingerprint)}\`` : PLATFORM_LABELS[platform]
 }
 
-// Mobile sections come first; every web preview (app web builds, Storybook) is listed below them.
+// Mobile sections come first; every web preview is listed below them.
 function renderMobileSection(section: SectionView): string[] {
   if (!section.update || !section.devClient) {
     return []
@@ -574,8 +576,8 @@ function renderMobileSection(section: SectionView): string[] {
   ]
 }
 
-// One table for every web preview (app web builds, Storybook), with long
-// content (e.g. Storybook's changed stories) collapsed below it.
+// One table for every web preview, with each preview's long content (details)
+// collapsed below it.
 function renderWebSection(sections: SectionView[]): string[] {
   const webPreviews = sections.flatMap(section => (section.web ? [section.web] : []))
   if (webPreviews.length === 0) {
@@ -667,11 +669,17 @@ function mergeCommentStates(markerComments: IssueComment[], marker: string): Pre
   return markerComments.reduce((state, comment) => mergeStates(state, parseState(comment.body, marker)), emptyState())
 }
 
-/** Deletes the expo continuous-deploy-fingerprint action's own comments, which ours replaces. */
-async function deleteLegacyComments(client: CommentClient): Promise<void> {
-  const legacyComments = (await client.listComments()).filter(comment =>
-    isBotComment(comment, EXPO_LEGACY_COMMENT_PREFIX),
-  )
+/**
+ * Deletes the expo continuous-deploy-fingerprint action's comments for this
+ * EAS project, which ours replaces. Other projects' comments are left alone,
+ * and nothing is deleted without a project id.
+ */
+async function deleteLegacyComments(client: CommentClient, settings: CommentSettings): Promise<void> {
+  if (!settings.projectId) {
+    return
+  }
+  const prefix = `${EXPO_LEGACY_COMMENT_PREFIX}${settings.projectId} -->`
+  const legacyComments = (await client.listComments()).filter(comment => isBotComment(comment, prefix))
   for (const legacyComment of legacyComments) {
     await deleteIgnoringMissing(client, legacyComment.id)
     log(`Deleted comment #${legacyComment.id}: an old continuous-deploy-fingerprint comment, now part of ours.`)
@@ -685,19 +693,30 @@ async function deleteDuplicateComments(client: CommentClient, duplicateComments:
   }
 }
 
-/** Writes into the oldest marker comment (creating it if there is none) and deletes duplicates. */
-async function writeComment(client: CommentClient, markerComments: IssueComment[], body: string): Promise<number> {
+/**
+ * Writes `state` into the oldest marker comment and deletes duplicates. With
+ * no marker comment it creates one, then keeps whichever marker comment is
+ * oldest (a concurrent writer may have created one too), merging the others
+ * into it, so racing creators end with one comment.
+ */
+async function writeComment(
+  client: CommentClient,
+  markerComments: IssueComment[],
+  state: PreviewState,
+  render: (state: PreviewState) => string,
+  settings: CommentSettings,
+): Promise<number> {
   const [canonicalComment, ...duplicateComments] = markerComments
   if (canonicalComment) {
-    await client.updateComment(canonicalComment.id, body)
+    await client.updateComment(canonicalComment.id, render(state))
     log(`Updated comment #${canonicalComment.id}.`)
     await deleteDuplicateComments(client, duplicateComments, canonicalComment.id)
     return canonicalComment.id
   }
-  const createdComment = await client.createComment(body)
+  const createdComment = await client.createComment(render(state))
   log(`Created comment #${createdComment.id}: no preview comment existed.`)
-  await deleteLegacyComments(client)
-  return createdComment.id
+  await deleteLegacyComments(client, settings)
+  return keepOldestComment(client, settings.marker, render)
 }
 
 interface WaitOptions {
@@ -751,18 +770,10 @@ export async function ensureComment(
   const [canonicalComment, ...duplicateComments] = markerComments
   if (canonicalComment && duplicateComments.length === 0) {
     log(`Preview comment #${canonicalComment.id} already exists; nothing to do.`)
-    await deleteLegacyComments(client)
+    await deleteLegacyComments(client, settings)
     return canonicalComment.id
   }
-  const writtenId = await writeComment(
-    client,
-    markerComments,
-    render(mergeCommentStates(markerComments, settings.marker)),
-  )
-  if (canonicalComment) {
-    return writtenId
-  }
-  return keepOldestComment(client, settings.marker, render)
+  return writeComment(client, markerComments, mergeCommentStates(markerComments, settings.marker), render, settings)
 }
 
 /** After creating: keeps the oldest marker comment, merging any entries the others hold into it, and deletes the rest. */
@@ -842,7 +853,9 @@ export async function publishEntry(
     const rateLimitWait = await attemptWrite(
       client,
       markerComments,
-      renderComment(mergeEntry(mergedState, entry), now(), settings),
+      mergeEntry(mergedState, entry),
+      state => renderComment(state, now(), settings),
+      settings,
     )
     if (rateLimitWait !== undefined) {
       // Never resend the throttled body: other writers may have written since.
@@ -886,10 +899,12 @@ function checkWrittenEntry(
 async function attemptWrite(
   client: CommentClient,
   markerComments: IssueComment[],
-  body: string,
+  state: PreviewState,
+  render: (state: PreviewState) => string,
+  settings: CommentSettings,
 ): Promise<number | undefined> {
   try {
-    await writeComment(client, markerComments, body)
+    await writeComment(client, markerComments, state, render, settings)
   } catch (error) {
     if (error instanceof GitHubRateLimitError) {
       return error.waitMilliseconds
@@ -1216,7 +1231,7 @@ export function settingsFromEnvironment(environment: Record<string, string | und
     .split(',')
     .map(app => app.trim())
     .filter(Boolean)
-  return { appOrder, marker }
+  return { appOrder, marker, projectId: environmentValue(environment, 'EAS_COMMENT_PROJECT_ID') || undefined }
 }
 
 function writeOutput(environment: Record<string, string | undefined>, name: string, value: string): void {

@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'bun:test'
 
-import { jobOverrides, parseEnvironmentDump, publicEnvironmentHash, resolveOverlay } from './eas-effective-env'
+import {
+  githubOutput,
+  jobOverrides,
+  parseEnvironmentDump,
+  publicEnvironmentHash,
+  resolveOverlay,
+} from './eas-effective-env'
 
 const localEnvironment = {
   EXPO_PUBLIC_API_BASE_URL: 'https://pr-12.example.test',
@@ -55,6 +61,12 @@ describe('jobOverrides', () => {
     expect(overrides).toEqual({ EXPO_PUBLIC_A: 'x=1', EXPO_PUBLIC_B: 'two words' })
   })
 
+  it('rejects values with a carriage return or line feed', () => {
+    expect(() => jobOverrides(undefined, 'EXPO_PUBLIC_A=one\rtwo=forged')).toThrow('carriage return or line feed')
+    expect(() => jobOverrides('https://a.test\rforged=1', '')).toThrow('api-base-url')
+    expect(() => jobOverrides('https://a.test\nforged=1', '')).toThrow('api-base-url')
+  })
+
   it('rejects an invalid variable name', () => {
     expect(() => jobOverrides(undefined, 'BAD-NAME=1')).toThrow('BAD-NAME')
   })
@@ -71,5 +83,15 @@ describe('publicEnvironmentHash', () => {
 describe('parseEnvironmentDump', () => {
   it('reads NUL-separated variables whose values contain = and newlines', () => {
     expect(parseEnvironmentDump('A=1\0B=x=y\0C=line1\nline2\0')).toEqual({ A: '1', B: 'x=y', C: 'line1\nline2' })
+  })
+})
+
+describe('githubOutput', () => {
+  it('writes each value between random delimiters', () => {
+    const output = githubOutput({ 'api-base-url': 'https://a.test' })
+    const [header, value, footer] = output.split('\n')
+    expect(header).toMatch(/^api-base-url<<EOF_[0-9a-f]{16}$/)
+    expect(value).toBe('https://a.test')
+    expect(footer).toBe(header?.split('<<')[1])
   })
 })

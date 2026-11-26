@@ -206,6 +206,7 @@ A failed deploy keeps showing the last successful URL. On PR close, report
 | `install-command` | `bun install --frozen-lockfile` | Install command, run from the repository root (add `--filter`, or `&& bun run codegen`) |
 | `eas-cli-version` | `21.8.0` | EAS CLI version |
 | `bun-version` | `1.4.5` | Bun version, when bun is not already on the runner |
+| `bun-version-file` | `''` | File with the Bun version (`.bun-version`, `package.json`); wins over `bun-version`. Set one of the two to match your lockfile |
 | `ios-environment`, `android-environment`, `ios-simulator-environment` | `''` | GitHub environments for non-PR build deployments; empty means none |
 | `sentry-org`, `sentry-project` | `''` | Upload the updates' sourcemaps to Sentry; skipped when either is empty |
 | `comment-marker` | `<!-- eas-preview -->` | Hidden marker of the PR comment; use the same one everywhere that writes it |
@@ -234,7 +235,7 @@ The reusable workflow sets none; its jobs get the calling job's:
 | `contents: read` | Check out the repository |
 | `pull-requests: write` | The PR comment |
 | `actions: read` | Link a failed entry to its job's log (falls back to the run) |
-| `deployments: write` | Only when you set the `*-environment` inputs |
+| `deployments: write` | Recommended when you set the `*-environment` inputs (for the build jobs' deployments) |
 
 ## Composite actions
 
@@ -260,8 +261,9 @@ that is queued, running or finished is reused; on PRs it must also stay
 installable for at least another day. Only when none qualifies does it start
 `eas build --no-wait`. The job then waits for a new or still-running build, so
 the comment ends on ready or failed. This mirrors expo/expo-github-action's
-`continuous-deploy-fingerprint`, whose old comments are removed when ours is
-created.
+`continuous-deploy-fingerprint`. If you used that action before, its old
+comments for the same EAS project (`eas-project-id`) are deleted whenever the
+comment is ensured or created; other projects' comments are left alone.
 
 Updates publish with `eas update --auto`, whose runtime version is the same
 fingerprint, so an update opens in any dev client built for its fingerprint.
@@ -275,12 +277,15 @@ state in the comment. GitHub has no compare-and-swap for comments, so after each
 final write the job waits a jittered moment, re-reads, and writes again if a
 concurrent writer dropped its entry. Writes from older runs never replace newer
 ones. Rate limits are waited out and the merge is redone from a fresh read. Only
-comments written by `github-actions[bot]` are edited or deleted.
+comments written by `github-actions[bot]` are edited or deleted, so the actions
+always write with the workflow's own `GITHUB_TOKEN` (there is no token input).
 
 The `prepare-comment` job ensures the comment before the other jobs start. When
 several workflows ensure at once and each creates a comment, every ensure
 re-lists afterwards and keeps the oldest (lowest id), the same one every writer
-picks, merging and deleting the rest. No job waits for another workflow.
+picks, merging and deleting the rest. A job that gives up waiting for the
+comment and creates one itself does the same. No job waits for another
+workflow.
 
 ## Versioning
 
@@ -294,8 +299,11 @@ Breaking changes get a new major tag.
 - Needs an `EXPO_TOKEN` secret. Fork PRs get no secrets and their token cannot
   comment, so skip them (as in the examples); the comment action itself skips
   quietly when it cannot write.
-- The comment is only edited when written by `github-actions[bot]`, i.e. with the
-  default `GITHUB_TOKEN`.
+- The comment is always written with the workflow's `GITHUB_TOKEN`, as
+  `github-actions[bot]`; a PAT or GitHub App token is not supported.
+- Tested on Linux runners (`ubuntu-latest`) only.
+- Set `bun-version` or `bun-version-file` to the Bun version your lockfile was
+  made with; the default is a fixed version.
 - Bun runs the scripts and is the default package manager; other package
   managers work through `install-command`, but the EAS CLI is set up with bun.
 - `api-base-url` is written to the shared EAS environment before builds, so

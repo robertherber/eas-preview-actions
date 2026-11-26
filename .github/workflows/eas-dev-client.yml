@@ -117,9 +117,13 @@ on:
         type: string
         default: 21.8.0
       bun-version:
-        description: Bun version (when bun is not already on the runner)
+        description: Bun version (when bun is not already on the runner); set this or bun-version-file to match your lockfile
         type: string
         default: 1.4.5
+      bun-version-file:
+        description: File with the Bun version (e.g. .bun-version or package.json); wins over bun-version when set
+        type: string
+        default: ''
       ios-environment:
         description: GitHub environment each finished non-PR iOS build is deployed to; empty for none
         type: string
@@ -182,9 +186,12 @@ jobs:
         continue-on-error: true
         with:
           mode: ensure
+          # Only this project's old continuous-deploy-fingerprint comments are removed.
+          eas-project-id: ${{ inputs.eas-project-id }}
           marker: ${{ inputs.comment-marker }}
           app-order: ${{ inputs.app-order }}
           bun-version: ${{ inputs.bun-version }}
+          bun-version-file: ${{ inputs.bun-version-file }}
 
   update-ios:
     name: Update (iOS)
@@ -223,6 +230,7 @@ jobs:
           status: publishing
           verify: "false"
           bun-version: ${{ inputs.bun-version }}
+          bun-version-file: ${{ inputs.bun-version-file }}
       - uses: robertherber/eas-preview-actions/actions/setup@v1
         with:
           working-directory: ${{ inputs.working-directory }}
@@ -231,6 +239,7 @@ jobs:
           install-command: ${{ inputs.install-command }}
           eas-cli-version: ${{ inputs.eas-cli-version }}
           bun-version: ${{ inputs.bun-version }}
+          bun-version-file: ${{ inputs.bun-version-file }}
           expo-token: ${{ secrets.EXPO_TOKEN }}
       - uses: robertherber/eas-preview-actions/actions/platform-update@v1
         id: update
@@ -319,6 +328,7 @@ jobs:
           status: publishing
           verify: "false"
           bun-version: ${{ inputs.bun-version }}
+          bun-version-file: ${{ inputs.bun-version-file }}
       - uses: robertherber/eas-preview-actions/actions/setup@v1
         with:
           working-directory: ${{ inputs.working-directory }}
@@ -327,6 +337,7 @@ jobs:
           install-command: ${{ inputs.install-command }}
           eas-cli-version: ${{ inputs.eas-cli-version }}
           bun-version: ${{ inputs.bun-version }}
+          bun-version-file: ${{ inputs.bun-version-file }}
           expo-token: ${{ secrets.EXPO_TOKEN }}
       - uses: robertherber/eas-preview-actions/actions/platform-update@v1
         id: update
@@ -421,6 +432,7 @@ jobs:
           status: checking
           verify: "false"
           bun-version: ${{ inputs.bun-version }}
+          bun-version-file: ${{ inputs.bun-version-file }}
       - uses: robertherber/eas-preview-actions/actions/setup@v1
         with:
           working-directory: ${{ inputs.working-directory }}
@@ -429,6 +441,7 @@ jobs:
           install-command: ${{ inputs.install-command }}
           eas-cli-version: ${{ inputs.eas-cli-version }}
           bun-version: ${{ inputs.bun-version }}
+          bun-version-file: ${{ inputs.bun-version-file }}
           expo-token: ${{ secrets.EXPO_TOKEN }}
       - uses: robertherber/eas-preview-actions/actions/fingerprint-build@v1
         id: build
@@ -552,6 +565,7 @@ jobs:
           status: checking
           verify: "false"
           bun-version: ${{ inputs.bun-version }}
+          bun-version-file: ${{ inputs.bun-version-file }}
       - uses: robertherber/eas-preview-actions/actions/setup@v1
         with:
           working-directory: ${{ inputs.working-directory }}
@@ -560,6 +574,7 @@ jobs:
           install-command: ${{ inputs.install-command }}
           eas-cli-version: ${{ inputs.eas-cli-version }}
           bun-version: ${{ inputs.bun-version }}
+          bun-version-file: ${{ inputs.bun-version-file }}
           expo-token: ${{ secrets.EXPO_TOKEN }}
       - uses: robertherber/eas-preview-actions/actions/fingerprint-build@v1
         id: build
@@ -683,6 +698,7 @@ jobs:
           status: checking
           verify: "false"
           bun-version: ${{ inputs.bun-version }}
+          bun-version-file: ${{ inputs.bun-version-file }}
       - uses: robertherber/eas-preview-actions/actions/setup@v1
         with:
           working-directory: ${{ inputs.working-directory }}
@@ -691,6 +707,7 @@ jobs:
           install-command: ${{ inputs.install-command }}
           eas-cli-version: ${{ inputs.eas-cli-version }}
           bun-version: ${{ inputs.bun-version }}
+          bun-version-file: ${{ inputs.bun-version-file }}
           expo-token: ${{ secrets.EXPO_TOKEN }}
       - uses: robertherber/eas-preview-actions/actions/fingerprint-build@v1
         id: build

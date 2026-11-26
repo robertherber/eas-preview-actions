@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import {
   buildCommentView,
   type CommentClient,
+  DEFAULT_SETTINGS,
   emptyState,
   ensureComment,
   entryFromEnvironment,
@@ -394,11 +395,22 @@ describe('web previews', () => {
     expect(sectionView(parseState(withPreview.comments.get(5)), 'my-app')?.web?.state).toBe('removed')
   })
 
-  it('ensuring the comment removes only the old expo comments', async () => {
+  it("ensuring the comment removes only this project's old expo comments", async () => {
     const { client, comments } = fakeCommentClient([
       { body: renderComment(emptyState(), now), id: 1 },
       { body: '<!-- some-other-bot-comment -->\nother', id: 2 },
       { body: '<!-- continuous-deploy-fingerprint-projectId:abc -->\nold expo', id: 3 },
+      { body: '<!-- continuous-deploy-fingerprint-projectId:other-project -->\nnot ours', id: 4 },
+      { body: '<!-- continuous-deploy-fingerprint-projectId:abcdef -->\nnot ours either', id: 5 },
+    ])
+    await ensureComment(client, () => now, { ...DEFAULT_SETTINGS, projectId: 'abc' })
+    expect([...comments.keys()].sort()).toEqual([1, 2, 4, 5])
+  })
+
+  it('deletes no old expo comments without a project id', async () => {
+    const { client, comments } = fakeCommentClient([
+      { body: renderComment(emptyState(), now), id: 1 },
+      { body: '<!-- continuous-deploy-fingerprint-projectId:abc -->\nold expo', id: 2 },
     ])
     await ensureComment(client, () => now)
     expect([...comments.keys()].sort()).toEqual([1, 2])
@@ -454,8 +466,9 @@ describe('ensureComment', () => {
       { body: '<!-- continuous-deploy-fingerprint-projectId:abc -->\nold', id: 1 },
     ])
 
-    const firstCommentId = await ensureComment(client, () => now)
-    const secondCommentId = await ensureComment(client, () => now)
+    const settings = { ...DEFAULT_SETTINGS, projectId: 'abc' }
+    const firstCommentId = await ensureComment(client, () => now, settings)
+    const secondCommentId = await ensureComment(client, () => now, settings)
 
     expect(createCount.count).toBe(1)
     expect(secondCommentId).toBe(firstCommentId)
@@ -532,12 +545,51 @@ describe('publishEntry', () => {
       { body: 'a human comment', id: 2 },
     ])
 
-    expect(await publishEntry(client, previewEntry(), fastOptions)).toBe('confirmed')
+    const settings = { ...DEFAULT_SETTINGS, projectId: 'abc' }
+    expect(await publishEntry(client, previewEntry(), { ...fastOptions, settings })).toBe('confirmed')
 
     const bodies = [...comments.values()]
     expect(bodies).toHaveLength(2)
     expect(bodies).toContain('a human comment')
     expect(bodies.some(body => body.startsWith('<!-- eas-preview -->'))).toBe(true)
+  })
+
+  it('ends with one comment when two writers time out waiting and both create one', async () => {
+    const { client, comments, createCount } = fakeCommentClient()
+    let listsWaiting = 0
+    let releaseLists: () => void = () => {}
+    const bothListed = new Promise<void>(resolve => {
+      releaseLists = resolve
+    })
+    // Both writers see no comment until both have listed, so both create one.
+    const racingClient: CommentClient = {
+      ...client,
+      async listComments() {
+        const result = await client.listComments()
+        if (listsWaiting < 2) {
+          listsWaiting += 1
+          if (listsWaiting === 2) {
+            releaseLists()
+          }
+          await bothListed
+        }
+        return result
+      },
+    }
+    // Interim writes (no verify loop to repair duplicates later).
+    const noWaitOptions = { ...fastOptions, createWaitAttempts: 0, verify: false }
+    const results = await Promise.all([
+      publishEntry(racingClient, previewEntry({ platform: 'ios' }), noWaitOptions),
+      publishEntry(racingClient, previewEntry({ platform: 'android', updateGroup: 'group-android' }), noWaitOptions),
+    ])
+
+    expect(createCount.count).toBe(2)
+    expect(results).toEqual(['written', 'written'])
+    expect([...comments.keys()]).toEqual([1])
+    expect(Object.keys(parseState(comments.get(1)).entries).sort()).toEqual([
+      'my-app:update:android',
+      'my-app:update:ios',
+    ])
   })
 
   it('never edits or deletes comments a person wrote, even with our markers', async () => {
@@ -770,9 +822,10 @@ describe('settings', () => {
   })
 
   it('reads the marker and app order from the environment and rejects a malformed marker', () => {
-    expect(settingsFromEnvironment({ EAS_COMMENT_APP_ORDER: ' b, a ,' })).toEqual({
+    expect(settingsFromEnvironment({ EAS_COMMENT_APP_ORDER: ' b, a ,', EAS_COMMENT_PROJECT_ID: 'abc' })).toEqual({
       appOrder: ['b', 'a'],
       marker: '<!-- eas-preview -->',
+      projectId: 'abc',
     })
     expect(() => settingsFromEnvironment({ EAS_COMMENT_MARKER: 'not a comment' })).toThrow('<!-- name -->')
   })

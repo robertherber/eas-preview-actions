@@ -57,9 +57,11 @@ report_failure() {
 failure_cause() {
   local output_file="$1"
   local cause
-  cause="$(sed 's/\x1b\[[0-9;]*m//g' "$output_file" | grep -iE 'error|failed|cannot|could not|not found|invalid' | grep -v '^[[:space:]]*$' | tail -n 1 || true)"
+  # A literal ESC: BSD sed does not understand \x1b.
+  local ansi_escape=$'s/\x1b\\[[0-9;]*m//g'
+  cause="$(sed "$ansi_escape" "$output_file" | grep -iE 'error|failed|cannot|could not|not found|invalid' | grep -v '^[[:space:]]*$' | tail -n 1 || true)"
   if [[ -z "$cause" ]]; then
-    cause="$(sed 's/\x1b\[[0-9;]*m//g' "$output_file" | grep -v '^[[:space:]]*$' | tail -n 1 || true)"
+    cause="$(sed "$ansi_escape" "$output_file" | grep -v '^[[:space:]]*$' | tail -n 1 || true)"
   fi
   printf '%s' "$cause" | sed 's/^[[:space:]]*//'
 }

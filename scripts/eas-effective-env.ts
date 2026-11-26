@@ -21,7 +21,7 @@
 //   bun eas-effective-env.ts exec <overlay.json> -- <command> [args...]
 //     Runs the command with the overlay applied.
 
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 
 // Shell bookkeeping that differs between the two dumps without coming from EAS.
@@ -57,6 +57,7 @@ export function parseEnvironmentDump(dump: string): Environment {
 export function jobOverrides(apiBaseUrl: string | undefined, overrides: string | undefined): Environment {
   const result: Environment = {}
   if (apiBaseUrl) {
+    rejectLineBreaks('api-base-url', apiBaseUrl)
     result.EXPO_PUBLIC_API_BASE_URL = apiBaseUrl
   }
   for (const rawLine of (overrides ?? '').split('\n')) {
@@ -73,11 +74,29 @@ export function jobOverrides(apiBaseUrl: string | undefined, overrides: string |
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
       throw new Error(`Invalid variable name in the env overrides: "${name}"`)
     }
+    rejectLineBreaks(`env-overrides ${name}`, value)
     if (value) {
       result[name] = value
     }
   }
   return result
+}
+
+/** Values end up in workflow outputs and logs; a CR or LF in one could forge extra lines there. */
+function rejectLineBreaks(label: string, value: string): void {
+  if (/[\r\n]/.test(value)) {
+    throw new Error(`${label} must not contain a carriage return or line feed`)
+  }
+}
+
+/** "name<<delimiter" output syntax with a random delimiter, so no value can end it early. */
+export function githubOutput(outputs: Record<string, string>): string {
+  return Object.entries(outputs)
+    .map(([name, value]) => {
+      const delimiter = `EOF_${randomBytes(8).toString('hex')}`
+      return `${name}<<${delimiter}\n${value}\n${delimiter}\n`
+    })
+    .join('')
 }
 
 /**
@@ -130,7 +149,7 @@ function resolveCommand([localDumpPath, easDumpPath, overlayPath, overridesPath]
   if (outputPath) {
     appendFileSync(
       outputPath,
-      `metro-env-hash=${publicEnvironmentHash(effectiveEnvironment)}\napi-base-url=${apiBaseUrl}\n`,
+      githubOutput({ 'api-base-url': apiBaseUrl, 'metro-env-hash': publicEnvironmentHash(effectiveEnvironment) }),
     )
   }
 }
